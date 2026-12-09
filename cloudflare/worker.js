@@ -1,1716 +1,8 @@
 /**
- * Bilibili AI Summary — Cloudflare Worker (v3.0)
- * ==============================================
- * - Redesigned Editorial Light & Studio Dark Web UI (single-file SPA)
- * - Full Markdown → Rich Editorial HTML rendering
- * - Admin Auth (HMAC-SHA256 signed session tokens)
- * - Online Monitor & Daily Briefing Settings (stored in R2)
- * - 4 Open-Source Email Styles with Live Interactive Visual Preview
- * - Native Shy Cron (cron.shyapi.de5.net) Auto-Sync & Trigger Endpoint
+ * Bilibili AI Summary — Cloudflare Worker (Pure Cloudflare Multi-User Edition)
+ * Backend modules: ./lib/{storage,auth,smtp,pipeline,backend}.js
  */
-
-const MAX_RESULTS = 10;
-const HISTORY_KEY = 'history/shared.json';
-const MONITOR_CONFIG_KEY = 'config/monitor.json';
-const MONITOR_ARCHIVE_KEY = 'monitor_archive/latest.json';
-const BILI_PROXY_DEF = 'https://bilisum-bili-proxy.vercel.app';
-const GH_OWNER_DEF = 'shiranzby';
-const GH_REPO_DEF = 'bilibili-ai-summary';
-const CRON_TASK_ID = 'bilisum-daily-monitor';
-
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Monitor-Token, X-Cron-Secret',
-};
-
-const DEFAULT_MONITOR_CONFIG = {
-  enabled: true,
-  schedule_mode: 'times', // 'times' | 'every_6h' | 'every_12h' | 'custom'
-  times_cst: ['08:00', '20:00'],
-  cron_utc: '0 0,12 * * *',
-  up_list: [
-    { mid: 21131684, name: '刺客边风', face: 'https://i2.hdslb.com/bfs/face/7d8e287d403f0b3f2fcc6b5f61417ed9ee7b530d.jpg' },
-    { mid: 448165099, name: '军情D7处', face: 'https://i1.hdslb.com/bfs/face/5e9ad8be00b4bcc62681d46ea4549bc44b3a88b2.jpg' },
-    { mid: 346563107, name: '波士顿圆脸', face: 'https://i2.hdslb.com/bfs/face/f8f0fc4114bb06a87481abe12faa006a383cbe6d.jpg' },
-    { mid: 72275943, name: '古必的精读书柜', face: 'https://i0.hdslb.com/bfs/face/7a6f456f98dff1ad76e95157d2278e092b35a99f.jpg' },
-    { mid: 413486376, name: '十万个挑战', face: 'https://i0.hdslb.com/bfs/face/95774d9dc096c918dc908e59c0c687c671acb3b2.jpg' },
-    { mid: 406636263, name: 'HOLA小测佬', face: 'https://i0.hdslb.com/bfs/face/8d076e9dffc6457c18d050b20195aba05c9996ea.jpg' },
-  ],
-  email_style: 'editorial',
-  merge_emails: true,
-  smtp_to: '',
-  check_window_hours: 72,
-  max_videos_per_run: 5,
-};
-
-// ═══════════════════════════════════════════════════════
-// Helpers & Responses
-// ═══════════════════════════════════════════════════════
-
-function uuid() { return crypto.randomUUID(); }
-function nowISO() { return new Date().toISOString(); }
-
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
-  });
-}
-
-function errorResponse(message, status = 400) {
-  return jsonResponse({ error: message }, status);
-}
-
-function htmlResponse(html, status = 200) {
-  return new Response(html, {
-    status,
-    headers: {
-      ...CORS_HEADERS,
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store, must-revalidate',
-    },
-  });
-}
-
-function base64UrlEncode(bytes) {
-  let str = '';
-  for (let i = 0; i < bytes.length; i++) str += String.fromCharCode(bytes[i]);
-  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function base64UrlDecode(str) {
-  const pad = '='.repeat((4 - (str.length % 4)) % 4);
-  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function safeEqual(a, b) {
-  const sa = String(a || '');
-  const sb = String(b || '');
-  if (sa.length !== sb.length) return false;
-  let diff = 0;
-  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
-  return diff === 0;
-}
-
-// ═══════════════════════════════════════════════════════
-// Auth (HMAC-SHA256 Signed Session Token)
-// ═══════════════════════════════════════════════════════
-
-async function getSigningKey(env) {
-  const secret = env.SESSION_SECRET || env.CRON_TRIGGER_SECRET || env.ADMIN_PASSWORD || env.GH_TOKEN || 'bilisum-dev-secret';
-  return crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign', 'verify']
-  );
-}
-
-const SESSION_COOKIE_NAME = 'bilisum_session';
-const PERSIST_TTL_MS = 90 * 24 * 3600 * 1000; // 90 days persistent single-device login
-const SHORT_TTL_MS = 24 * 3600 * 1000;        // 24 hours non-persistent session
-
-function getCookieValue(request, name) {
-  const raw = request.headers.get('Cookie') || '';
-  const parts = raw.split(';');
-  for (const p of parts) {
-    const idx = p.indexOf('=');
-    if (idx < 0) continue;
-    if (p.slice(0, idx).trim() === name) return decodeURIComponent(p.slice(idx + 1).trim());
-  }
-  return '';
-}
-
-function buildSessionCookie(request, token, remember) {
-  const isHttps = (request.url || '').startsWith('https://');
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-  ];
-  if (isHttps) attrs.push('Secure');
-  if (remember) attrs.push(`Max-Age=${Math.floor(PERSIST_TTL_MS / 1000)}`);
-  return attrs.join('; ');
-}
-
-function buildClearSessionCookie(request) {
-  const isHttps = (request.url || '').startsWith('https://');
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    'Max-Age=0',
-  ];
-  if (isHttps) attrs.push('Secure');
-  return attrs.join('; ');
-}
-
-async function createSessionToken(env, username, remember = true) {
-  const ttl = remember ? PERSIST_TTL_MS : SHORT_TTL_MS;
-  const exp = Date.now() + ttl;
-  const payload = JSON.stringify({ u: username, exp, rem: remember ? 1 : 0 });
-  const payloadB64 = base64UrlEncode(new TextEncoder().encode(payload));
-  const key = await getSigningKey(env);
-  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
-  const sigB64 = base64UrlEncode(new Uint8Array(sigBuf));
-  return { token: `${payloadB64}.${sigB64}`, expires_at: new Date(exp).toISOString(), remember };
-}
-
-async function verifyRawToken(tokenStr, env) {
-  if (!tokenStr) return null;
-  const parts = String(tokenStr).trim().split('.');
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts;
-  try {
-    const key = await getSigningKey(env);
-    const sigBytes = base64UrlDecode(sigB64);
-    const ok = await crypto.subtle.verify('HMAC', key, sigBytes, new TextEncoder().encode(payloadB64));
-    if (!ok) return null;
-    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    if (!payload.exp || Date.now() > payload.exp) return null;
-    return { username: payload.u || 'admin', exp: payload.exp, remember: Boolean(payload.rem), token: tokenStr };
-  } catch {
-    return null;
-  }
-}
-
-async function verifySessionToken(request, env) {
-  const auth = request.headers.get('Authorization') || '';
-  const m = auth.match(/^Bearer\s+(.+)$/i);
-  if (m) {
-    const res = await verifyRawToken(m[1], env);
-    if (res) return res;
-  }
-  const cookieTok = getCookieValue(request, SESSION_COOKIE_NAME);
-  if (cookieTok) {
-    const res = await verifyRawToken(cookieTok, env);
-    if (res) return res;
-  }
-  return null;
-}
-
-async function handleLogin(request, env) {
-  const body = await request.json().catch(() => ({}));
-  const username = String(body.username || '').trim();
-  const password = String(body.password || '');
-  const remember = body.remember !== false;
-  const expectedUser = (env.ADMIN_USERNAME || 'shiran').trim();
-  const expectedPass = env.ADMIN_PASSWORD || '';
-
-  if (!expectedPass) {
-    return errorResponse('服务端尚未配置 ADMIN_PASSWORD Secret，请先通过 wrangler secret put ADMIN_PASSWORD 配置', 503);
-  }
-  if (!safeEqual(username, expectedUser) || !safeEqual(password, expectedPass)) {
-    return errorResponse('账号或密码错误', 401);
-  }
-  const sess = await createSessionToken(env, expectedUser, remember);
-  return new Response(JSON.stringify({
-    ok: true,
-    username: expectedUser,
-    token: sess.token,
-    expires_at: sess.expires_at,
-    remember,
-  }), {
-    status: 200,
-    headers: {
-      ...CORS_HEADERS,
-      'Content-Type': 'application/json; charset=utf-8',
-      'Set-Cookie': buildSessionCookie(request, sess.token, remember),
-    },
-  });
-}
-
-async function handleAuthMe(request, env) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return jsonResponse({ authenticated: false, username: '' });
-
-  // Sliding auto-renewal for persistent single-device logins (< 60 days remaining -> refresh to 90 days)
-  const remaining = sess.exp - Date.now();
-  const shouldRenew = sess.remember && remaining < 60 * 24 * 3600 * 1000;
-  let freshToken = sess.token;
-  let expiresAt = new Date(sess.exp).toISOString();
-  const headers = { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' };
-
-  if (shouldRenew) {
-    const renewed = await createSessionToken(env, sess.username, true);
-    freshToken = renewed.token;
-    expiresAt = renewed.expires_at;
-    headers['Set-Cookie'] = buildSessionCookie(request, freshToken, true);
-  }
-
-  return new Response(JSON.stringify({
-    authenticated: true,
-    username: sess.username,
-    token: freshToken,
-    expires_at: expiresAt,
-    remember: sess.remember,
-  }), { status: 200, headers });
-}
-
-async function handleLogout(request) {
-  return new Response(JSON.stringify({ ok: true }), {
-    status: 200,
-    headers: {
-      ...CORS_HEADERS,
-      'Content-Type': 'application/json; charset=utf-8',
-      'Set-Cookie': buildClearSessionCookie(request),
-    },
-  });
-}
-
-// ═══════════════════════════════════════════════════════
-// GitHub Actions Helpers
-// ═══════════════════════════════════════════════════════
-
-async function dispatchWorkflow(env, inputs) {
-  const owner = env.GH_OWNER || GH_OWNER_DEF;
-  const repo = env.GH_REPO || GH_REPO_DEF;
-  const dispatchUrl = `https://api.github.com/repos/${owner}/${repo}/actions/workflows/summary.yml/dispatches`;
-  const ghResp = await fetch(dispatchUrl, {
-    method: 'POST',
-    headers: {
-      'Accept': 'application/vnd.github.v3+json',
-      'Authorization': `Bearer ${env.GH_TOKEN}`,
-      'Content-Type': 'application/json',
-      'User-Agent': 'bilibili-ai-summary-worker/3.0',
-    },
-    body: JSON.stringify({ ref: env.GH_REF || 'main', inputs }),
-  });
-  return ghResp;
-}
-
-async function fetchGHRunId(env, minCreatedMs = 0) {
-  const owner = env.GH_OWNER || GH_OWNER_DEF;
-  const repo = env.GH_REPO || GH_REPO_DEF;
-  const token = env.GH_TOKEN || '';
-  if (!token) return null;
-  const url = `https://api.github.com/repos/${owner}/${repo}/actions/runs?event=workflow_dispatch&per_page=5`;
-  try {
-    const resp = await fetch(url, {
-      headers: {
-        'Accept': 'application/vnd.github.v3+json',
-        'Authorization': `Bearer ${token}`,
-        'User-Agent': 'bilibili-ai-summary-worker/3.0',
-      },
-    });
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const runs = data.workflow_runs || [];
-    for (const r of runs) {
-      const rMs = r.created_at ? new Date(r.created_at).getTime() : 0;
-      if (!minCreatedMs || rMs >= minCreatedMs - 8000) {
-        if (r.status !== 'completed') return r.id;
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-async function captureRunId(env, jobId, createdAtIso) {
-  if (!env.BILIBILI_BUCKET || !env.GH_TOKEN) return;
-  const minMs = createdAtIso ? new Date(createdAtIso).getTime() : Date.now();
-  await new Promise(res => setTimeout(res, 2600));
-  const runId = await fetchGHRunId(env, minMs);
-  if (runId) {
-    try {
-      const existing = await env.BILIBILI_BUCKET.get(`pending/${jobId}.json`);
-      if (existing) {
-        const jobData = await existing.json();
-        jobData.run_id = runId;
-        await env.BILIBILI_BUCKET.put(`pending/${jobId}.json`, JSON.stringify(jobData), {
-          httpMetadata: { contentType: 'application/json' },
-        });
-      }
-    } catch {}
-  }
-}
-
-async function fetchGHRunStatus(env, runId) {
-  const owner = env.GH_OWNER || GH_OWNER_DEF;
-  const repo = env.GH_REPO || GH_REPO_DEF;
-  const token = env.GH_TOKEN || '';
-  if (!token || !runId) return null;
-  try {
-    const resp = await fetch(`https://api.github.com/repos/${owner}/${repo}/actions/runs/${runId}`, {
-      headers: {
-        'Accept': 'application/vnd.github.v3+json',
-        'Authorization': `Bearer ${token}`,
-        'User-Agent': 'bilibili-ai-summary-worker/3.0',
-      },
-    });
-    if (!resp.ok) return null;
-    return await resp.json();
-  } catch {
-    return null;
-  }
-}
-
-function ghStatusToSteps(ghStatus, ghConclusion, startedAt, realStage, isPending) {
-  const steps = [
-    { name: '任务创建', done: true, active: false },
-    { name: '下载音频', done: false, active: false },
-    { name: '语音转录', done: false, active: false },
-    { name: 'AI 总结', done: false, active: false },
-  ];
-  if (realStage === 'summarizing') {
-    steps[1].done = true;
-    steps[2].done = true;
-    steps[3].active = true;
-    return steps;
-  }
-  if (realStage === 'transcribing') {
-    steps[1].done = true;
-    steps[2].active = true;
-    return steps;
-  }
-  if (realStage === 'downloading') {
-    steps[1].active = true;
-    return steps;
-  }
-  if (isPending) {
-    // While job is still pending in R2, never mark all 4 steps done!
-    const elapsed = startedAt ? (Date.now() - new Date(startedAt).getTime()) / 1000 : 0;
-    if (elapsed < 22) {
-      steps[1].active = true;
-    } else if (elapsed < 48) {
-      steps[1].done = true;
-      steps[2].active = true;
-    } else {
-      steps[1].done = true;
-      steps[2].done = true;
-      steps[3].active = true;
-    }
-    return steps;
-  }
-  if (ghStatus === 'completed' && ghConclusion === 'success') {
-    steps.forEach(s => { s.done = true; s.active = false; });
-  }
-  return steps;
-}
-
-// ═══════════════════════════════════════════════════════
-// Monitor Config + Shy Cron Sync (cron.shyapi.de5.net)
-// ═══════════════════════════════════════════════════════
-
-function cstTimesToUtcCron(timesCst, scheduleMode, customCron) {
-  if (scheduleMode === 'every_6h') return '0 */6 * * *';
-  if (scheduleMode === 'every_12h') return '0 0,12 * * *';
-  if (scheduleMode === 'custom' && customCron && customCron.trim().split(/\s+/).length === 5) {
-    return customCron.trim();
-  }
-  // Convert Beijing Time (UTC+8) HH:MM list -> UTC cron
-  const valid = (Array.isArray(timesCst) ? timesCst : [])
-    .map(t => String(t || '').trim())
-    .filter(t => /^\d{1,2}:\d{2}$/.test(t));
-  if (valid.length === 0) return '0 0,12 * * *';
-
-  // Use the minute of the first time slot (standard 5-field cron shares one minute field)
-  const firstMin = parseInt(valid[0].split(':')[1], 10);
-  const minute = Number.isFinite(firstMin) && firstMin >= 0 && firstMin <= 59 ? firstMin : 0;
-  const utcHours = [];
-  for (const t of valid) {
-    const h = parseInt(t.split(':')[0], 10);
-    if (Number.isFinite(h) && h >= 0 && h <= 23) {
-      const uh = (h - 8 + 24) % 24;
-      if (!utcHours.includes(uh)) utcHours.push(uh);
-    }
-  }
-  utcHours.sort((a, b) => a - b);
-  return `${minute} ${utcHours.join(',')} * * *`;
-}
-
-async function readMonitorConfig(env) {
-  const defaultFaceMap = new Map(DEFAULT_MONITOR_CONFIG.up_list.map(u => [Number(u.mid), u.face]));
-  if (!env.BILIBILI_BUCKET) return { ...DEFAULT_MONITOR_CONFIG };
-  try {
-    const obj = await env.BILIBILI_BUCKET.get(MONITOR_CONFIG_KEY);
-    if (!obj) return { ...DEFAULT_MONITOR_CONFIG };
-    const saved = await obj.json();
-    const merged = { ...DEFAULT_MONITOR_CONFIG, ...saved };
-    if (Array.isArray(merged.up_list)) {
-      merged.up_list = merged.up_list.map(u => ({
-        mid: Number(u.mid),
-        name: u.name || String(u.mid),
-        face: (u.face || defaultFaceMap.get(Number(u.mid)) || '').replace(/^http:\/\//, 'https://'),
-      }));
-    }
-    return merged;
-  } catch {
-    return { ...DEFAULT_MONITOR_CONFIG };
-  }
-}
-
-async function syncToShyCron(env, config, originUrl) {
-  const cronBase = (env.CRON_BASE_URL || '').trim().replace(/\/+$/, '');
-  const cronUser = (env.CRON_USERNAME || '').trim();
-  const cronPass = env.CRON_PASSWORD || '';
-  const triggerSecret = env.CRON_TRIGGER_SECRET || '';
-
-  if (!cronBase || !cronUser || !cronPass) {
-    return { ok: false, skipped: true, reason: '未配置 CRON_BASE_URL / CRON_USERNAME / CRON_PASSWORD' };
-  }
-
-  try {
-    // 1. Login to Shy Cron
-    const loginResp = await fetch(`${cronBase}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: cronUser, password: cronPass }),
-    });
-    if (!loginResp.ok) {
-      return { ok: false, error: `Shy Cron 登录失败 (HTTP ${loginResp.status})` };
-    }
-    const setCookie = loginResp.headers.get('set-cookie') || '';
-    const cookieMatch = setCookie.match(/shy_cron_session=([^;]+)/);
-    if (!cookieMatch) {
-      return { ok: false, error: 'Shy Cron 未返回会话 Cookie' };
-    }
-    const cookieHeader = `shy_cron_session=${cookieMatch[1]}`;
-
-    // 2. Check existing task for expected_updated_at
-    let expectedUpdatedAt = null;
-    try {
-      const listResp = await fetch(`${cronBase}/api/tasks`, {
-        headers: { 'Cookie': cookieHeader },
-      });
-      if (listResp.ok) {
-        const listData = await listResp.json();
-        const found = (listData.tasks || []).find(item => item?.task?.id === CRON_TASK_ID);
-        if (found?.task?.updated_at) {
-          expectedUpdatedAt = found.task.updated_at;
-        }
-      }
-    } catch {}
-
-    // 3. Upsert task in Shy Cron
-    const callbackTarget = `${originUrl.replace(/\/+$/, '')}/api/cron-trigger`;
-    const payload = {
-      id: CRON_TASK_ID,
-      name: 'B站AI摘要 · UP主定时监控日报',
-      project_id: 'bilisum',
-      project_name: 'B站AI摘要',
-      environment: 'production',
-      cron: config.cron_utc || '0 0,12 * * *',
-      offset_minutes: 0,
-      url: callbackTarget,
-      method: 'POST',
-      enabled: Boolean(config.enabled),
-      timeout_seconds: 25,
-      retries: 1,
-      headers: triggerSecret ? { 'X-Cron-Secret': triggerSecret } : {},
-      body: JSON.stringify({ source: 'shy-cron', task: CRON_TASK_ID }),
-    };
-    if (expectedUpdatedAt) {
-      payload.expected_updated_at = expectedUpdatedAt;
-    }
-
-    const saveResp = await fetch(`${cronBase}/api/tasks`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Cookie': cookieHeader,
-      },
-      body: JSON.stringify(payload),
-    });
-    const saveText = await saveResp.text();
-    let saveData = {};
-    try { saveData = JSON.parse(saveText); } catch {}
-    if (!saveResp.ok) {
-      return { ok: false, error: `同步任务失败 (HTTP ${saveResp.status}): ${saveText.slice(0, 180)}` };
-    }
-    return {
-      ok: true,
-      task_id: saveData?.task?.id || CRON_TASK_ID,
-      cron_utc: saveData?.task?.cron || payload.cron,
-      enabled: payload.enabled,
-      next_run_at: saveData?.state?.next_run_at || '',
-      target_url: callbackTarget,
-    };
-  } catch (e) {
-    return { ok: false, error: `Shy Cron 网络异常: ${e.message}` };
-  }
-}
-
-async function handleGetMonitorConfig(request, env) {
-  // Allow either logged-in admin OR GitHub Actions with X-Monitor-Token
-  const sess = await verifySessionToken(request, env);
-  const monToken = request.headers.get('X-Monitor-Token') || '';
-  const hasServiceAuth = Boolean(env.CRON_TRIGGER_SECRET && safeEqual(monToken, env.CRON_TRIGGER_SECRET));
-
-  if (!sess && !hasServiceAuth) {
-    return errorResponse('需要登录管理员账号', 401);
-  }
-  const config = await readMonitorConfig(env);
-  return jsonResponse({ ok: true, config });
-}
-
-async function handleSaveMonitorConfig(request, env) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return errorResponse('需要登录管理员账号', 401);
-
-  const body = await request.json().catch(() => ({}));
-  const prev = await readMonitorConfig(env);
-
-  const validStyles = ['editorial', 'minimal', 'bilibili', 'compact'];
-  const emailStyle = validStyles.includes(body.email_style) ? body.email_style : (prev.email_style || 'editorial');
-  const scheduleMode = ['times', 'every_6h', 'every_12h', 'custom'].includes(body.schedule_mode)
-    ? body.schedule_mode
-    : 'times';
-  const timesCst = Array.isArray(body.times_cst)
-    ? body.times_cst.map(s => String(s || '').trim()).filter(s => /^\d{1,2}:\d{2}$/.test(s))
-    : prev.times_cst;
-
-  const upList = [];
-  if (Array.isArray(body.up_list)) {
-    const seen = new Set();
-    for (const item of body.up_list) {
-      const mid = parseInt(typeof item === 'object' ? item.mid : item, 10);
-      if (Number.isFinite(mid) && mid > 0 && !seen.has(mid)) {
-        seen.add(mid);
-        const rawFace = (typeof item === 'object' && item.face) ? String(item.face).trim() : '';
-        upList.push({
-          mid,
-          name: typeof item === 'object' && item.name ? String(item.name).slice(0, 60) : String(mid),
-          face: rawFace.replace(/^http:\/\//, 'https://').slice(0, 240),
-        });
-      }
-    }
-  }
-
-  const cronUtc = cstTimesToUtcCron(timesCst, scheduleMode, body.cron_utc);
-  const newConfig = {
-    enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
-    schedule_mode: scheduleMode,
-    times_cst: timesCst.length > 0 ? timesCst : ['08:00', '20:00'],
-    cron_utc: cronUtc,
-    up_list: upList.length > 0 ? upList : prev.up_list,
-    email_style: emailStyle,
-    merge_emails: body.merge_emails !== undefined ? Boolean(body.merge_emails) : true,
-    smtp_to: String(body.smtp_to || '').trim().slice(0, 120),
-    check_window_hours: Math.max(6, Math.min(720, parseInt(body.check_window_hours || '72', 10) || 72)),
-    max_videos_per_run: Math.max(1, Math.min(20, parseInt(body.max_videos_per_run || '5', 10) || 5)),
-    updated_at: nowISO(),
-    updated_by: sess.username,
-  };
-
-  if (env.BILIBILI_BUCKET) {
-    await env.BILIBILI_BUCKET.put(MONITOR_CONFIG_KEY, JSON.stringify(newConfig), {
-      httpMetadata: { contentType: 'application/json' },
-    });
-  }
-
-  // Prefer custom domain bilisum.cc.cd if accessed via it, otherwise current origin
-  const reqOrigin = new URL(request.url).origin;
-  const cronSync = await syncToShyCron(env, newConfig, reqOrigin);
-
-  // Persist last cron sync status inside config for visibility
-  newConfig.last_cron_sync = { ...cronSync, synced_at: nowISO() };
-  if (env.BILIBILI_BUCKET) {
-    await env.BILIBILI_BUCKET.put(MONITOR_CONFIG_KEY, JSON.stringify(newConfig), {
-      httpMetadata: { contentType: 'application/json' },
-    });
-  }
-
-  return jsonResponse({ ok: true, config: newConfig, cron_sync: cronSync });
-}
-
-async function handleUpLookup(request, env) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return errorResponse('需要登录管理员账号', 401);
-
-  const q = (new URL(request.url).searchParams.get('q') || '').trim();
-  const match = q.match(/(?:space\.bilibili\.com\/|^)(\d{1,15})/);
-  if (!match) return errorResponse('请输入有效的 UP 主 UID 或主页链接（如 space.bilibili.com/346563107）', 400);
-  const mid = match[1];
-
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  try {
-    const r = await fetch(`${proxyBase}/api/bili-card?mid=${mid}`);
-    const d = await r.json();
-    if (d.ok) {
-      return jsonResponse({
-        ok: true,
-        mid: Number(mid),
-        name: d.name || mid,
-        face: (d.face || '').replace(/^http:\/\//, 'https://'),
-        fans: d.fans || 0,
-      });
-    }
-    return jsonResponse({ ok: true, mid: Number(mid), name: mid, face: '', note: '未查到昵称，已按 UID 添加' });
-  } catch {
-    return jsonResponse({ ok: true, mid: Number(mid), name: mid, face: '', note: '昵称解析超时，已按 UID 添加' });
-  }
-}
-
-async function handleCronTrigger(request, env) {
-  const url = new URL(request.url);
-  const secret = request.headers.get('X-Cron-Secret') || url.searchParams.get('secret') || '';
-  if (!env.CRON_TRIGGER_SECRET || !safeEqual(secret, env.CRON_TRIGGER_SECRET)) {
-    return errorResponse('Invalid cron secret', 401);
-  }
-  const cfg = await readMonitorConfig(env);
-  if (cfg.enabled === false) {
-    return jsonResponse({ ok: true, skipped: true, reason: 'monitor disabled in config' }, 200);
-  }
-  const ghResp = await dispatchWorkflow(env, { bvid: '', email_style: cfg.email_style || 'editorial' });
-  if (!ghResp.ok && ghResp.status !== 204) {
-    const errText = await ghResp.text().catch(() => '');
-    return errorResponse(`GitHub dispatch failed: HTTP ${ghResp.status} ${errText.slice(0, 120)}`, 502);
-  }
-  return jsonResponse({ ok: true, triggered_at: nowISO(), email_style: cfg.email_style || 'editorial' }, 202);
-}
-
-async function handleManualMonitorRun(request, env) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return errorResponse('需要登录管理员账号', 401);
-  const cfg = await readMonitorConfig(env);
-  const ghResp = await dispatchWorkflow(env, { bvid: '', email_style: cfg.email_style || 'editorial' });
-  if (!ghResp.ok && ghResp.status !== 204) {
-    const errText = await ghResp.text().catch(() => '');
-    return errorResponse(`触发失败: HTTP ${ghResp.status} ${errText.slice(0, 120)}`, 502);
-  }
-  return jsonResponse({ ok: true, message: '已触发 GitHub Actions 监控任务，约 1~2 分钟后完成' }, 202);
-}
-
-async function readMonitorArchive(env) {
-  if (!env.BILIBILI_BUCKET) return [];
-  try {
-    const obj = await env.BILIBILI_BUCKET.get(MONITOR_ARCHIVE_KEY);
-    if (!obj) return [];
-    const data = await obj.json();
-    return Array.isArray(data.videos) ? data.videos : [];
-  } catch {
-    return [];
-  }
-}
-
-async function handlePostMonitorArchive(request, env) {
-  const monToken = request.headers.get('X-Monitor-Token') || '';
-  if (!env.CRON_TRIGGER_SECRET || !safeEqual(monToken, env.CRON_TRIGGER_SECRET)) {
-    return errorResponse('Invalid monitor token', 401);
-  }
-  if (!env.BILIBILI_BUCKET) return errorResponse('R2 未配置', 503);
-  const body = await request.json().catch(() => ({}));
-  const incoming = Array.isArray(body.videos) ? body.videos : [];
-  const existing = await readMonitorArchive(env);
-  const byBvid = new Map();
-  existing.forEach(v => { if (v && v.bvid) byBvid.set(v.bvid, v); });
-  incoming.forEach(v => {
-    if (v && v.bvid) {
-      byBvid.set(v.bvid, {
-        bvid: v.bvid,
-        mid: Number(v.mid) || 0,
-        up_name: v.up_name || '',
-        title: v.title || v.bvid,
-        summary: v.summary || '',
-        duration: v.duration || '',
-        pub_time: v.pub_time || '',
-        url: v.url || `https://www.bilibili.com/video/${v.bvid}`,
-        created: v.created || 0,
-        archived_at: nowISO(),
-      });
-    }
-  });
-  const merged = Array.from(byBvid.values())
-    .sort((a, b) => (b.created || 0) - (a.created || 0))
-    .slice(0, 150);
-  await env.BILIBILI_BUCKET.put(MONITOR_ARCHIVE_KEY, JSON.stringify({ videos: merged, updated_at: nowISO() }), {
-    httpMetadata: { contentType: 'application/json' },
-  });
-  return jsonResponse({ ok: true, total: merged.length });
-}
-
-async function handleGetMonitorArchive(request, env) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return errorResponse('需要登录管理员账号', 401);
-  const midFilter = parseInt(new URL(request.url).searchParams.get('mid') || '0', 10);
-  let videos = await readMonitorArchive(env);
-  if (midFilter) videos = videos.filter(v => Number(v.mid) === midFilter);
-  return jsonResponse({ ok: true, videos });
-}
-
-const LIBRARY_KEY = 'config/library.json';
-const DEFAULT_LIBRARY = {
-  summary_folders: [
-    { id: 'tech', name: '科技', color: '#2563EB' },
-    { id: 'history', name: '历史', color: '#D97706' },
-    { id: 'game', name: '游戏', color: '#7C3AED' },
-    { id: 'software', name: '软件', color: '#059669' },
-  ],
-  up_folders: [
-    { id: 'up_news', name: '国际时政', color: '#E11D48' },
-    { id: 'up_tech', name: '数码科技', color: '#2563EB' },
-    { id: 'up_know', name: '知识科普', color: '#059669' },
-    { id: 'up_fun', name: '趣味娱乐', color: '#D97706' },
-  ],
-  fav_folders: [
-    { id: 'fav_default', name: '默认收藏夹', color: '#FB7299' },
-    { id: 'fav_deep', name: '深度干货', color: '#2563EB' },
-  ],
-  job_tags: {},
-  up_tags: {},
-  fav_folder_map: {},
-  watch_later: [],
-  favorites: [],
-};
-
-function sanitizeFolderList(arr, fallback) {
-  if (!Array.isArray(arr) || !arr.length) return fallback.map(f => ({ ...f }));
-  const seen = new Set();
-  const out = [];
-  for (const f of arr.slice(0, 40)) {
-    const id = String(f?.id || '').trim().slice(0, 32) || ('f_' + Date.now() + '_' + out.length);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    out.push({
-      id,
-      name: String(f?.name || '').trim().slice(0, 20) || '未命名',
-      color: /^#[0-9a-fA-F]{3,8}$/.test(String(f?.color || '')) ? String(f.color) : '#2563EB',
-    });
-  }
-  return out.length ? out : fallback.map(f => ({ ...f }));
-}
-
-function sanitizeLibrary(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const legacyFolders = Array.isArray(src.folders) && src.folders.length ? src.folders : null;
-  const summary_folders = sanitizeFolderList(src.summary_folders || legacyFolders, DEFAULT_LIBRARY.summary_folders);
-  const up_folders = sanitizeFolderList(src.up_folders, DEFAULT_LIBRARY.up_folders);
-  const fav_folders = sanitizeFolderList(src.fav_folders, DEFAULT_LIBRARY.fav_folders);
-
-  const cleanTagMap = (m, validSet) => {
-    const out = {};
-    if (m && typeof m === 'object') {
-      Object.keys(m).slice(0, 500).forEach(k => {
-        const arr = Array.isArray(m[k]) ? [...new Set(m[k].map(String).filter(id => validSet.has(id)))] : [];
-        if (arr.length) out[String(k)] = arr;
-      });
-    }
-    return out;
-  };
-  const cleanVidList = (arr) => {
-    if (!Array.isArray(arr)) return [];
-    const seen = new Set();
-    const out = [];
-    for (const v of arr) {
-      if (!v || !v.bvid) continue;
-      const bvid = String(v.bvid).trim();
-      if (!bvid || seen.has(bvid)) continue;
-      seen.add(bvid);
-      out.push({
-        bvid,
-        job_id: String(v.job_id || ''),
-        mid: Number(v.mid) || 0,
-        title: String(v.title || bvid).slice(0, 180),
-        author: String(v.author || '').slice(0, 60),
-        face: String(v.face || '').slice(0, 300),
-        pic: String(v.pic || '').slice(0, 300),
-        duration: String(v.duration || '').slice(0, 20),
-        play: Number(v.play) || 0,
-        danmaku: Number(v.danmaku) || 0,
-        created: Number(v.created) || 0,
-        url: String(v.url || `https://www.bilibili.com/video/${bvid}`).slice(0, 300),
-        added_at: String(v.added_at || nowISO()),
-      });
-      if (out.length >= 300) break;
-    }
-    return out;
-  };
-
-  const sumSet = new Set(summary_folders.map(f => f.id));
-  const upSet = new Set(up_folders.map(f => f.id));
-  const favSet = new Set(fav_folders.map(f => f.id));
-
-  return {
-    folders: summary_folders,
-    summary_folders,
-    up_folders,
-    fav_folders,
-    job_tags: cleanTagMap(src.job_tags, sumSet),
-    up_tags: cleanTagMap(src.up_tags, upSet),
-    fav_folder_map: cleanTagMap(src.fav_folder_map, favSet),
-    watch_later: cleanVidList(src.watch_later),
-    favorites: cleanVidList(src.favorites),
-    updated_at: src.updated_at || nowISO(),
-  };
-}
-
-async function readLibrary(env) {
-  if (!env.BILIBILI_BUCKET) return sanitizeLibrary(DEFAULT_LIBRARY);
-  try {
-    const obj = await env.BILIBILI_BUCKET.get(LIBRARY_KEY);
-    if (!obj) return sanitizeLibrary(DEFAULT_LIBRARY);
-    return sanitizeLibrary(await obj.json());
-  } catch {
-    return sanitizeLibrary(DEFAULT_LIBRARY);
-  }
-}
-
-async function handleGetLibrary(request, env) {
-  const lib = await readLibrary(env);
-  return jsonResponse({ ok: true, library: lib });
-}
-
-async function handleSaveLibrary(request, env) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return errorResponse('需要登录管理员账号以同步云端标签库', 401);
-  if (!env.BILIBILI_BUCKET) return errorResponse('R2 未配置', 503);
-  const body = await request.json().catch(() => ({}));
-  const clean = sanitizeLibrary(body.library || body);
-  clean.updated_at = nowISO();
-  await env.BILIBILI_BUCKET.put(LIBRARY_KEY, JSON.stringify(clean), {
-    httpMetadata: { contentType: 'application/json' },
-  });
-  return jsonResponse({ ok: true, library: clean });
-}
-
-async function fetchBiliUpPage(proxyBase, mid, pn, ps) {
-  const url = `${proxyBase}/api/bili-up?mid=${mid}&pn=${pn}&ps=${ps}`;
-  const delays = [400, 900];
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(12000) });
-      if (r.ok) {
-        const d = await r.json();
-        if (d && (d.code === 0 || Array.isArray(d?.data?.list?.vlist))) return d;
-      }
-    } catch {}
-    if (attempt < delays.length) await new Promise(res => setTimeout(res, delays[attempt]));
-  }
-  return null;
-}
-
-async function handleGetUpVideos(request, env, ctx) {
-  const sess = await verifySessionToken(request, env);
-  if (!sess) return errorResponse('需要登录管理员账号', 401);
-
-  const reqUrl = new URL(request.url);
-  const midParam = (reqUrl.searchParams.get('mid') || '').trim();
-  const midsParam = (reqUrl.searchParams.get('mids') || '').trim();
-  const pn = Math.max(1, Math.min(parseInt(reqUrl.searchParams.get('pn') || '1', 10) || 1, 50));
-  const ps = Math.max(4, Math.min(parseInt(reqUrl.searchParams.get('ps') || '20', 10) || 20, 30));
-  const forceRefresh = reqUrl.searchParams.get('refresh') === '1';
-
-  // Cloudflare Edge Cache (5 min TTL) per (mid, mids, pn, ps) unless ?refresh=1
-  const cache = typeof caches !== 'undefined' ? caches.default : null;
-  const cacheKeyUrl = new URL(reqUrl.origin + '/__cache/up-videos-v2');
-  cacheKeyUrl.searchParams.set('mid', midParam);
-  if (midsParam) cacheKeyUrl.searchParams.set('mids', midsParam);
-  cacheKeyUrl.searchParams.set('pn', String(pn));
-  cacheKeyUrl.searchParams.set('ps', String(ps));
-  const cacheReq = new Request(cacheKeyUrl.toString(), { method: 'GET' });
-  if (cache && !forceRefresh) {
-    const hit = await cache.match(cacheReq);
-    if (hit) {
-      const cloned = new Response(hit.body, hit);
-      cloned.headers.set('X-Feed-Cache', 'HIT');
-      return cloned;
-    }
-  }
-
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  const cfg = await readMonitorConfig(env);
-  const upMetaMap = new Map((cfg.up_list || []).map(u => [Number(u.mid), u]));
-  const archive = await readMonitorArchive(env);
-  const summaryMap = new Map();
-  archive.forEach(v => { if (v && v.bvid) summaryMap.set(v.bvid, v); });
-
-  const mapVlist = (vlist, midNum) => {
-    const meta = upMetaMap.get(midNum) || {};
-    return (vlist || []).map(v => {
-      const arch = summaryMap.get(v.bvid);
-      const rawPic = (v.pic || '').replace(/^http:\/\//, 'https://');
-      return {
-        bvid: v.bvid,
-        mid: midNum,
-        author: v.author || meta.name || String(midNum),
-        face: (meta.face || '').replace(/^http:\/\//, 'https://'),
-        title: v.title || v.bvid,
-        description: v.description || '',
-        duration: v.length || '',
-        created: v.created || 0,
-        play: v.play || 0,
-        danmaku: v.video_review || 0,
-        pic: rawPic,
-        url: `https://www.bilibili.com/video/${v.bvid}`,
-        summary: arch ? arch.summary : '',
-        archived: Boolean(arch && arch.summary),
-      };
-    });
-  };
-
-  const respondCached = (payload) => {
-    const resp = new Response(JSON.stringify(payload), {
-      status: 200,
-      headers: {
-        ...CORS_HEADERS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=300',
-        'X-Feed-Cache': 'MISS',
-      },
-    });
-    if (cache && ctx && payload.ok && Array.isArray(payload.videos) && payload.videos.length > 0) {
-      ctx.waitUntil(cache.put(cacheReq, resp.clone()));
-    }
-    return resp;
-  };
-
-  if (midParam === 'all' || midParam === 'group') {
-    let ups = (cfg.up_list || []).slice(0, 15);
-    if (midsParam) {
-      const allow = new Set(midsParam.split(',').map(s => Number(s.trim())).filter(n => n > 0));
-      ups = ups.filter(u => allow.has(Number(u.mid)));
-    }
-    if (!ups.length) {
-      return respondCached({ ok: true, mid: midParam, pn, ps, total: 0, has_more: false, videos: [], cached_at: nowISO() });
-    }
-    const perUp = ups.length <= 2 ? 12 : (ups.length <= 5 ? 8 : 6);
-    const allVids = [];
-    let anyMore = false;
-    let totalCount = 0;
-
-    // Staggered batches of 3 to avoid Bilibili burst rate-limits
-    for (let i = 0; i < ups.length; i += 3) {
-      const batch = ups.slice(i, i + 3);
-      const batchRes = await Promise.all(
-        batch.map(async u => {
-          const d = await fetchBiliUpPage(proxyBase, Number(u.mid), pn, perUp);
-          const vlist = d?.data?.list?.vlist || [];
-          const cnt = Number(d?.data?.page?.count || 0);
-          return { mid: Number(u.mid), items: mapVlist(vlist, Number(u.mid)), cnt };
-        })
-      );
-      batchRes.forEach(r => {
-        totalCount += r.cnt;
-        if (r.items.length > 0 && (r.cnt > pn * perUp || (r.cnt === 0 && r.items.length >= perUp))) anyMore = true;
-        allVids.push(...r.items);
-      });
-      if (i + 3 < ups.length) await new Promise(res => setTimeout(res, 90));
-    }
-
-    const seen = new Set();
-    const merged = allVids
-      .filter(v => { if (!v.bvid || seen.has(v.bvid)) return false; seen.add(v.bvid); return true; })
-      .sort((a, b) => (b.created || 0) - (a.created || 0));
-
-    return respondCached({
-      ok: true,
-      mid: midParam,
-      pn,
-      ps: perUp,
-      total: totalCount,
-      has_more: anyMore,
-      videos: merged,
-      cached_at: nowISO(),
-    });
-  }
-
-  if (!/^\d+$/.test(midParam)) return errorResponse('无效的 UP 主 UID', 400);
-  const midNum = Number(midParam);
-
-  try {
-    const d = await fetchBiliUpPage(proxyBase, midNum, pn, ps);
-    if (!d) throw new Error('代理暂不可用，请稍后重试');
-    const items = mapVlist(d?.data?.list?.vlist || [], midNum);
-    const total = Number(d?.data?.page?.count || 0);
-    const hasMore = items.length > 0 && (total > 0 ? (pn * ps) < total : items.length >= ps);
-    return respondCached({
-      ok: true,
-      mid: midNum,
-      pn,
-      ps,
-      total,
-      has_more: hasMore,
-      videos: items,
-      code: d.code,
-      cached_at: nowISO(),
-    });
-  } catch (e) {
-    const fallback = pn === 1 ? archive.filter(v => Number(v.mid) === midNum) : [];
-    return jsonResponse({ ok: true, mid: midNum, pn, ps, total: fallback.length, has_more: false, videos: fallback, warning: '实时列表拉取失败: ' + e.message });
-  }
-}
-
-// ═══════════════════════════════════════════════════════
-// R2 Storage & History & Jobs
-// ═══════════════════════════════════════════════════════
-
-async function cleanupExcessResults(R2) {
-  const objects = [];
-  let cursor;
-  do {
-    const listed = await R2.list({ cursor, limit: 1000 });
-    for (const obj of listed.objects) {
-      if (obj.key.startsWith('results/')) objects.push({ key: obj.key, uploaded: obj.uploaded });
-    }
-    cursor = listed.truncated ? listed.cursor : undefined;
-  } while (cursor);
-  objects.sort((a, b) => new Date(a.uploaded) - new Date(b.uploaded));
-  const toDelete = objects.slice(0, Math.max(0, objects.length - MAX_RESULTS));
-  for (const obj of toDelete) await R2.delete(obj.key);
-  return toDelete.length;
-}
-
-async function handleGetHistory(request, env) {
-  if (!env.BILIBILI_BUCKET) return jsonResponse({ error: 'R2 not configured' }, 503);
-  try {
-    const obj = await env.BILIBILI_BUCKET.get(HISTORY_KEY);
-    if (!obj) return jsonResponse([]);
-    const data = await obj.json();
-    return jsonResponse(data.jobs || []);
-  } catch {
-    return jsonResponse([]);
-  }
-}
-
-async function handlePostHistory(request, env) {
-  if (!env.BILIBILI_BUCKET) return jsonResponse({ error: 'R2 not configured' }, 503);
-  try {
-    const body = await request.json();
-    const trimmed = (body.jobs || []).slice(0, 100);
-    await env.BILIBILI_BUCKET.put(HISTORY_KEY, JSON.stringify({ jobs: trimmed, updated_at: nowISO() }), {
-      httpMetadata: { contentType: 'application/json' },
-    });
-    return jsonResponse({ ok: true, count: trimmed.length });
-  } catch (e) {
-    return jsonResponse({ error: e.message }, 500);
-  }
-}
-
-async function handleDeleteHistory(request, env) {
-  if (!env.BILIBILI_BUCKET) return jsonResponse({ error: 'R2 not configured' }, 503);
-  await env.BILIBILI_BUCKET.delete(HISTORY_KEY);
-  return jsonResponse({ ok: true });
-}
-
-function formatSecDuration(sec) {
-  const s = parseInt(sec, 10) || 0;
-  if (s <= 0) return '';
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  const pad = n => String(n).padStart(2, '0');
-  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
-}
-
-async function handleSubmit(request, env, ctx) {
-  const body = await request.json().catch(() => ({}));
-  const url = body.url;
-  const summary_template = body.summary_template || '';
-  const custom_email = body.email || '';
-  const email_style = body.email_style || 'editorial';
-  const send_email = body.send_email === false ? false : true;
-  if (!url || typeof url !== 'string') {
-    return errorResponse('请提供 B站视频 URL 或 BV 号');
-  }
-
-  let bvid = url.trim();
-  const bvMatch = bvid.match(/BV[a-zA-Z0-9]{8,12}/);
-  if (bvMatch) bvid = bvMatch[0];
-  else {
-    const avMatch = bvid.match(/[Aa][Vv](\d+)/);
-    if (avMatch) bvid = 'av' + avMatch[1];
-    else {
-      const urlM = bvid.match(/bilibili\.com\/video\/([A-Za-z0-9]+)/i);
-      if (urlM) bvid = urlM[1];
-    }
-  }
-  if (!/^BV[a-zA-Z0-9]{8,12}$/.test(bvid) && !/^av\d+$/i.test(bvid)) {
-    return errorResponse('无法解析视频 ID，请输入 B站视频链接或 BV 号');
-  }
-
-  // Resolve real video title / owner / duration immediately so pending card never shows bare BV id
-  const pNum = Math.max(1, parseInt(body.p || '1', 10) || 1);
-  let title = String(body.title || '').trim();
-  let owner = String(body.owner || '').trim();
-  let duration = String(body.duration || '').trim();
-  let pic = String(body.pic || '').trim().replace(/^http:\/\//, 'https://');
-  if ((!title || pNum > 1) && /^BV/i.test(bvid)) {
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 3200);
-      const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-      const ir = await fetch(`${proxyBase}/api/bili-info?bvid=${encodeURIComponent(bvid)}`, { signal: ctrl.signal });
-      clearTimeout(timer);
-      if (ir.ok) {
-        const idata = await ir.json();
-        const info = idata?.info;
-        if (info) {
-          const pages = Array.isArray(info.pages) ? info.pages : [];
-          const matchedPage = pages.find(pg => Number(pg.page) === pNum);
-          if (!title) {
-            title = info.title || '';
-            if (pages.length > 1 && matchedPage?.part) title = `${title} [P${pNum}: ${matchedPage.part}]`;
-          }
-          if (!owner) owner = info.owner?.name || '';
-          if (!duration) duration = formatSecDuration(matchedPage?.duration || info.duration);
-          if (!pic && info.pic) pic = String(info.pic).replace(/^http:\/\//, 'https://');
-        }
-      }
-    } catch {}
-  }
-
-  const jobId = uuid();
-  const job = {
-    id: jobId, bvid, p: pNum, url: bvid, status: 'pending',
-    created_at: nowISO(), updated_at: nowISO(),
-    summary: null, title: title || bvid, owner, duration, pic,
-    error: '', email_style, send_email,
-  };
-
-  if (env.BILIBILI_BUCKET) {
-    env.BILIBILI_BUCKET.put(`pending/${jobId}.json`, JSON.stringify(job), {
-      httpMetadata: { contentType: 'application/json' },
-    }).catch(() => {});
-  }
-
-  const inputs = { bvid, job_id: jobId, send_email: send_email ? 'true' : 'false' };
-  if (pNum > 1) inputs.p = String(pNum);
-  if (summary_template) inputs.summary_template = summary_template;
-  if (custom_email) inputs.email = custom_email;
-  if (email_style) inputs.email_style = email_style;
-
-  try {
-    const ghResp = await dispatchWorkflow(env, inputs);
-    if (ghResp.status !== 204 && ghResp.status !== 201 && ghResp.status !== 200) {
-      if (env.BILIBILI_BUCKET) cleanupExcessResults(env.BILIBILI_BUCKET).catch(() => {});
-      return jsonResponse({
-        job_id: jobId, bvid, title: job.title, owner, duration, pic, status: 'pending',
-        warning: 'GitHub Actions 触发可能失败: HTTP ' + ghResp.status,
-      }, 201);
-    }
-    ctx.waitUntil(captureRunId(env, jobId, job.created_at));
-  } catch (err) {
-    console.error('GitHub dispatch error:', err.message);
-  }
-
-  if (env.BILIBILI_BUCKET) cleanupExcessResults(env.BILIBILI_BUCKET).catch(() => {});
-  return jsonResponse({ job_id: jobId, bvid, title: job.title, owner, duration, pic, status: 'pending' }, 201);
-}
-
-async function handleListJobs(request, env) {
-  if (!env.BILIBILI_BUCKET) {
-    return jsonResponse({ jobs: [], total: 0, note: 'R2 未配置' });
-  }
-  const url = new URL(request.url);
-  const status = url.searchParams.get('status') || '';
-  const limit = Math.min(parseInt(url.searchParams.get('limit') || '50', 10), 100);
-  const jobs = [];
-  let cursor;
-  do {
-    const listed = await env.BILIBILI_BUCKET.list({ cursor, limit: 1000 });
-    for (const obj of listed.objects) {
-      if (jobs.length >= limit) break;
-      if (!obj.key.startsWith('pending/') && !obj.key.startsWith('results/')) continue;
-      const raw = await env.BILIBILI_BUCKET.get(obj.key);
-      if (!raw) continue;
-      const job = await raw.json();
-      if (status && job.status !== status) continue;
-      jobs.push(job);
-    }
-    if (jobs.length >= limit) break;
-    cursor = listed.truncated ? listed.cursor : undefined;
-  } while (cursor);
-  jobs.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-  return jsonResponse({ jobs, total: jobs.length });
-}
-
-async function handleGetJob(request, env, jobId) {
-  if (!env.BILIBILI_BUCKET) return errorResponse('R2 未配置', 503);
-  let raw = await env.BILIBILI_BUCKET.get(`pending/${jobId}.json`);
-  const isPending = Boolean(raw);
-  if (!raw) raw = await env.BILIBILI_BUCKET.get(`results/${jobId}.json`);
-  if (!raw) return errorResponse('任务不存在', 404);
-  const job = await raw.json();
-  if (job.status !== 'completed' && job.status !== 'failed') {
-    if (job.run_id) {
-      const ghRun = await fetchGHRunStatus(env, job.run_id);
-      if (ghRun) {
-        job.gh_status = ghRun.status;
-        job.gh_conclusion = ghRun.conclusion;
-        job.gh_html_url = ghRun.html_url;
-      }
-    }
-    job.gh_steps = ghStatusToSteps(job.gh_status || '', job.gh_conclusion || '', job.created_at, job.stage || '', isPending);
-  }
-  return jsonResponse(job);
-}
-
-async function handleProgress(request, env) {
-  if (!env.BILIBILI_BUCKET) return jsonResponse({ ok: false }, 503);
-  const body = await request.json().catch(() => ({}));
-  const jobId = String(body.job_id || '').trim();
-  const stage = String(body.stage || '').trim();
-  if (!jobId || !['downloading', 'transcribing', 'summarizing'].includes(stage)) {
-    return errorResponse('invalid progress payload', 400);
-  }
-  try {
-    const existing = await env.BILIBILI_BUCKET.get(`pending/${jobId}.json`);
-    if (existing) {
-      const jobData = await existing.json();
-      jobData.stage = stage;
-      jobData.updated_at = nowISO();
-      await env.BILIBILI_BUCKET.put(`pending/${jobId}.json`, JSON.stringify(jobData), {
-        httpMetadata: { contentType: 'application/json' },
-      });
-    }
-  } catch {}
-  return jsonResponse({ ok: true, job_id: jobId, stage });
-}
-
-async function handleDeleteJob(request, env, jobId) {
-  if (!env.BILIBILI_BUCKET) return jsonResponse({ deleted: true, job_id: jobId });
-  let deleted = false;
-  if (await env.BILIBILI_BUCKET.get(`pending/${jobId}.json`)) {
-    await env.BILIBILI_BUCKET.delete(`pending/${jobId}.json`); deleted = true;
-  }
-  if (await env.BILIBILI_BUCKET.get(`results/${jobId}.json`)) {
-    await env.BILIBILI_BUCKET.delete(`results/${jobId}.json`); deleted = true;
-  }
-  if (!deleted) return errorResponse('任务不存在', 404);
-  return jsonResponse({ deleted: true, job_id: jobId });
-}
-
-async function handleBiliCover(request, env, ctx) {
-  const bvid = (new URL(request.url).searchParams.get('bvid') || '').trim();
-  const bvMatch = bvid.match(/BV[a-zA-Z0-9]{8,12}/);
-  if (!bvMatch) return errorResponse('无效的 BV 号', 400);
-  const cleanBvid = bvMatch[0];
-
-  const cache = typeof caches !== 'undefined' ? caches.default : null;
-  const reqUrl = new URL(request.url);
-  const cacheKeyUrl = new URL(reqUrl.origin + '/__cache/bili-cover-v1?bvid=' + encodeURIComponent(cleanBvid));
-  const cacheReq = new Request(cacheKeyUrl.toString(), { method: 'GET' });
-  if (cache) {
-    const hit = await cache.match(cacheReq);
-    if (hit) return new Response(hit.body, hit);
-  }
-
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  try {
-    const ir = await fetch(`${proxyBase}/api/bili-info?bvid=${encodeURIComponent(cleanBvid)}`, { signal: AbortSignal.timeout(6000) });
-    if (ir.ok) {
-      const idata = await ir.json();
-      const info = idata?.info;
-      if (info && info.pic) {
-        const pic = String(info.pic).replace(/^http:\/\//, 'https://');
-        const payload = {
-          ok: true,
-          bvid: cleanBvid,
-          pic,
-          title: info.title || '',
-          owner: info.owner?.name || '',
-          duration: formatSecDuration(info.duration),
-        };
-        const resp = new Response(JSON.stringify(payload), {
-          status: 200,
-          headers: {
-            ...CORS_HEADERS,
-            'Content-Type': 'application/json; charset=utf-8',
-            'Cache-Control': 'public, max-age=86400',
-          },
-        });
-        if (cache && ctx) ctx.waitUntil(cache.put(cacheReq, resp.clone()));
-        return resp;
-      }
-    }
-  } catch {}
-  return jsonResponse({ ok: false, bvid: cleanBvid, pic: '' });
-}
-
-async function handleCallback(request, env) {
-  if (!env.BILIBILI_BUCKET) return errorResponse('R2 未配置', 503);
-  const body = await request.json();
-  const { job_id, bvid, status, summary, transcript, title, timings, owner, pubdate, duration, pic, error, error_stage, error_hint } = body;
-  if (!job_id || !bvid) return errorResponse('缺少 job_id 或 bvid', 400);
-  const pending = await env.BILIBILI_BUCKET.get(`pending/${job_id}.json`);
-  if (!pending) return errorResponse('任务不存在或已处理', 404);
-  let pendingData = {};
-  try { pendingData = await pending.json(); } catch {}
-
-  const resolvedPic = String(pic || pendingData.pic || '').trim().replace(/^http:\/\//, 'https://');
-  const result = {
-    id: job_id, bvid, status: status || 'completed',
-    summary: summary || null,
-    transcript: transcript || '',
-    title: title || pendingData.title || '',
-    timings: timings || {},
-    owner: owner || pendingData.owner || '',
-    pubdate: pubdate || null,
-    duration: duration || pendingData.duration || '',
-    pic: resolvedPic,
-    error: error || '',
-    error_stage: error_stage || '',
-    error_hint: error_hint || '',
-    completed_at: nowISO(),
-    video_url: `https://www.bilibili.com/video/${bvid}`,
-  };
-  await env.BILIBILI_BUCKET.put(`results/${job_id}.json`, JSON.stringify(result), {
-    httpMetadata: { contentType: 'application/json' },
-  });
-  await env.BILIBILI_BUCKET.delete(`pending/${job_id}.json`);
-  return jsonResponse({ status: 'ok', job_id });
-}
-
-async function handleStats(request, env) {
-  if (!env.BILIBILI_BUCKET) {
-    return jsonResponse({ mode: 'localstorage', max_results: MAX_RESULTS });
-  }
-  let pending = 0, completed = 0;
-  let cursor;
-  do {
-    const listed = await env.BILIBILI_BUCKET.list({ cursor, limit: 1000 });
-    for (const obj of listed.objects) {
-      if (obj.key.startsWith('pending/')) pending++;
-      if (obj.key.startsWith('results/')) completed++;
-    }
-    cursor = listed.truncated ? listed.cursor : undefined;
-  } while (cursor);
-  return jsonResponse({ mode: 'r2', pending_jobs: pending, completed_jobs: completed, max_results: MAX_RESULTS });
-}
-
-async function handleCron(event, env) {
-  if (!env.BILIBILI_BUCKET) return;
-  await cleanupExcessResults(env.BILIBILI_BUCKET);
-}
-
-// ═══════════════════════════════════════════════════════
-// Fast Edge AI (100% Free SiliconFlow LLM Pool: Re-Summarize & Video Q&A)
-// ═══════════════════════════════════════════════════════
-
-const FREE_EDGE_LLMS = [
-  'Qwen/Qwen2.5-7B-Instruct',
-  'Qwen/Qwen3-8B',
-  'THUDM/GLM-4-9B-0414',
-];
-
-function smartTrimText(text, maxChars = 9000) {
-  const s = String(text || '');
-  if (s.length <= maxChars) return { text: s, trimmed: false };
-  const head = Math.floor(maxChars * 0.40);
-  const mid = Math.floor(maxChars * 0.28);
-  const tail = maxChars - head - mid;
-  const midStart = Math.max(head, Math.floor((s.length - mid) / 2));
-  return {
-    text: s.slice(0, head) + '\n\n[...中段部分内容已省略...]\n\n' + s.slice(midStart, midStart + mid) + '\n\n[...后段部分内容已省略...]\n\n' + s.slice(-tail),
-    trimmed: true,
-  };
-}
-
-async function callFreeSiliconFlowChat(env, messages, maxTokens = 1600) {
-  const apiKey = (env.SILICONFLOW_API_KEY || '').trim();
-  if (!apiKey) throw new Error('Worker 未配置 SILICONFLOW_API_KEY');
-
-  let lastErr = '';
-  for (const model of FREE_EDGE_LLMS) {
-    const payload = {
-      model,
-      messages,
-      temperature: 0.35,
-      max_tokens: maxTokens,
-    };
-    if (model.toLowerCase().includes('qwen3')) payload.enable_thinking = false;
-
-    try {
-      const resp = await fetch('https://api.siliconflow.cn/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(14000),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        const content = (data?.choices?.[0]?.message?.content || '').trim();
-        if (content) return { content, model };
-      } else {
-        const errBody = await resp.text().catch(() => '');
-        lastErr = `${model} HTTP ${resp.status}: ${errBody.slice(0, 140)}`;
-        if (resp.status === 401 || resp.status === 403) break;
-      }
-    } catch (e) {
-      lastErr = `${model} 异常: ${e.message}`;
-    }
-  }
-  throw new Error(lastErr || '免费 AI 模型调用失败');
-}
-
-const RESUMMARIZE_PROMPTS = {
-  daily: {
-    sys: `你是一个专业的视频内容分析师。根据视频转录文本生成高可读性日报简报，严格按以下 Markdown 结构输出：
-
-**核心主题**
-用 1-2 句话直接点明视频核心议题与结论。
-
-**要点提炼**
-用编号列表列出 4-6 个关键信息点，每条采用「**关键词/小标题**：精炼阐述（1-2句话）」格式。
-
-**总结**
-用 2-3 句话凝练视频背后的核心视角与价值。`,
-  },
-  notes: {
-    sys: `你是一个专业知识整理专家。请将视频转录整理为结构化深度笔记，包含：
-**核心主题**（一句话概括）
-**要点提炼**（6-8条带「**主题词**：详细论点+具体案例或数据」的编号条目）
-**总结**（可落地的实践建议与思考延伸）`,
-  },
-  quotes: {
-    sys: `你是内容策展编辑。请提炼视频中最有洞察力的观点与金句，使用以下结构：
-**核心主题**（视频最核心的一句洞察）
-**要点提炼**（5-7条编号观点，格式为「**金句/观点**：结合上下文的简明解读」）
-**总结**（适合转发分享的一段精华推荐语）`,
-  },
-  flashcards: {
-    sys: `你是高效学习教练。请把视频核心知识改写为「问答记忆卡片」，使用以下结构：
-**核心主题**（本视频最值得掌握的核心概念）
-**要点提炼**（5-6组编号问答，格式为「**问：核心问题？** 答：精准简洁的答案」）
-**总结**（一句话复习口诀或记忆框架）`,
-  },
-};
-
-async function handleResummarize(request, env) {
-  const body = await request.json().catch(() => ({}));
-  const transcript = String(body.transcript || '').trim();
-  const title = String(body.title || '').trim();
-  const style = RESUMMARIZE_PROMPTS[body.style] ? body.style : 'daily';
-  const jobId = String(body.job_id || '').trim();
-
-  if (transcript.length < 30) {
-    return errorResponse('当前任务缺少足够长度的转录文本，无法直接重生成，请重新处理整个视频', 400);
-  }
-
-  const t0 = Date.now();
-  const { text: trimmed, trimmed: wasTrimmed } = smartTrimText(transcript, 4200);
-  const note = wasTrimmed ? '\n\n[注：原视频较长，已按开篇/中段/结尾采样精简]' : '';
-  const messages = [
-    { role: 'system', content: RESUMMARIZE_PROMPTS[style].sys },
-    { role: 'user', content: `视频标题：${title || '未命名视频'}\n\n转录内容：\n---\n${trimmed}\n---${note}` },
-  ];
-
-  try {
-    const { content, model } = await callFreeSiliconFlowChat(env, messages, 950);
-    const elapsed = Number(((Date.now() - t0) / 1000).toFixed(1));
-
-    // Persist updated summary & per-style cache to R2 result if exists
-    if (jobId && env.BILIBILI_BUCKET) {
-      try {
-        const obj = await env.BILIBILI_BUCKET.get(`results/${jobId}.json`);
-        if (obj) {
-          const rec = await obj.json();
-          rec.summaries = { ...(rec.summaries || {}), [style]: content };
-          rec.summary = content;
-          rec.error = '';
-          rec.error_stage = '';
-          rec.error_hint = '';
-          rec.summary_style = style;
-          rec.updated_at = nowISO();
-          await env.BILIBILI_BUCKET.put(`results/${jobId}.json`, JSON.stringify(rec), {
-            httpMetadata: { contentType: 'application/json' },
-          });
-        }
-      } catch {}
-    }
-    return jsonResponse({ ok: true, summary: content, model, style, elapsed });
-  } catch (e) {
-    return errorResponse('AI 重生成失败：' + e.message, 502);
-  }
-}
-
-async function handleBiliInfo(request, env) {
-  const url = new URL(request.url);
-  const bvid = (url.searchParams.get('bvid') || '').trim();
-  if (!/^BV[0-9A-Za-z]{6,}$/.test(bvid)) return errorResponse('无效 BV 号', 400);
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  try {
-    const r = await fetch(`${proxyBase}/api/bili-info?bvid=${encodeURIComponent(bvid)}`, { signal: AbortSignal.timeout(6000) });
-    const data = await r.json();
-    return jsonResponse(data);
-  } catch (e) {
-    return errorResponse('获取视频信息失败: ' + e.message, 502);
-  }
-}
-
-async function handleBiliPreview(request, env) {
-  const url = new URL(request.url);
-  const bvid = (url.searchParams.get('bvid') || '').trim();
-  const p = (url.searchParams.get('p') || '1').trim();
-  if (!/^BV[0-9A-Za-z]{6,}$/.test(bvid)) return errorResponse('无效 BV 号', 400);
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  try {
-    const r = await fetch(`${proxyBase}/api/bili-preview?bvid=${encodeURIComponent(bvid)}&p=${encodeURIComponent(p)}`, {
-      signal: AbortSignal.timeout(7000),
-    });
-    const data = await r.json();
-    return jsonResponse(data);
-  } catch (e) {
-    return jsonResponse({ ok: false, bvid, error: e.message, video_urls: [] });
-  }
-}
-
-async function handleBiliMedia(request) {
-  const reqUrl = new URL(request.url);
-  const target = (reqUrl.searchParams.get('url') || '').trim();
-  if (!target) return errorResponse('缺少 url', 400);
-  let parsed;
-  try {
-    parsed = new URL(target);
-  } catch {
-    return errorResponse('非法 url', 400);
-  }
-  const host = parsed.hostname.toLowerCase();
-  const allowed = host.endsWith('.bilivideo.com') || host.endsWith('.bilivideo.cn') || host.endsWith('.hdslb.com') || host.endsWith('.akamaized.net');
-  if (!allowed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
-    return errorResponse('不允许的媒体源域名', 403);
-  }
-  const fwdHeaders = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-    'Referer': 'https://www.bilibili.com/',
-    'Origin': 'https://www.bilibili.com',
-  };
-  const range = request.headers.get('Range');
-  if (range) fwdHeaders['Range'] = range;
-  try {
-    const upstream = await fetch(parsed.toString(), { headers: fwdHeaders });
-    const respHeaders = new Headers(CORS_HEADERS);
-    for (const h of ['Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'Cache-Control']) {
-      const val = upstream.headers.get(h);
-      if (val) respHeaders.set(h, val);
-    }
-    if (!respHeaders.has('Content-Type')) respHeaders.set('Content-Type', 'video/mp4');
-    if (!respHeaders.has('Accept-Ranges')) respHeaders.set('Accept-Ranges', 'bytes');
-    return new Response(upstream.body, { status: upstream.status, headers: respHeaders });
-  } catch (e) {
-    return errorResponse('媒体流代理失败: ' + e.message, 502);
-  }
-}
-
-async function handleBiliFav(request, env) {
-  const url = new URL(request.url);
-  const fid = (url.searchParams.get('fid') || '').trim();
-  const pn = (url.searchParams.get('pn') || '1').trim();
-  if (!fid) return errorResponse('请提供收藏夹 ID 或链接', 400);
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  try {
-    const r = await fetch(`${proxyBase}/api/bili-fav?fid=${encodeURIComponent(fid)}&pn=${encodeURIComponent(pn)}`, {
-      signal: AbortSignal.timeout(8000),
-    });
-    const data = await r.json();
-    return jsonResponse(data);
-  } catch (e) {
-    return errorResponse('拉取 B 站收藏夹失败: ' + e.message, 502);
-  }
-}
-
-async function handleBiliSearch(request, env) {
-  const url = new URL(request.url);
-  const kw = (url.searchParams.get('kw') || '').trim();
-  const page = (url.searchParams.get('page') || '1').trim();
-  if (!kw) return errorResponse('请输入搜索关键词', 400);
-  const proxyBase = (env.BILI_PROXY_URL || BILI_PROXY_DEF).replace(/\/+$/, '');
-  try {
-    const r = await fetch(`${proxyBase}/api/bili-search?kw=${encodeURIComponent(kw)}&page=${encodeURIComponent(page)}`, {
-      signal: AbortSignal.timeout(8000),
-    });
-    const data = await r.json();
-    return jsonResponse(data);
-  } catch (e) {
-    return errorResponse('搜索 B 站视频失败: ' + e.message, 502);
-  }
-}
-
-async function handleSynthesize(request, env) {
-  const body = await request.json().catch(() => ({}));
-  const items = Array.isArray(body.items) ? body.items.slice(0, 6) : [];
-  const topic = String(body.topic || '').trim();
-  if (items.length < 2) {
-    return errorResponse('请至少选择 2 条已完成摘要的视频进行主题综述', 400);
-  }
-  const blocks = items.map((it, i) => {
-    const sum = String(it.summary || '').slice(0, 1400);
-    return `【视频 ${i + 1}】${it.title || it.bvid}（UP主：${it.owner || '未知'}）\n${sum}`;
-  }).join('\n\n---\n\n');
-  const sys = `你是一个资深知识策展人与研究分析师。请综合用户提供的多条视频摘要，提炼出一份跨视频的深度主题综述，严格使用以下 Markdown 结构：
-
-**跨视频核心共识**
-用 2-3 句话总结这些视频共同指向的核心趋势或结论。
-
-**视角对比与关键洞察**
-用编号列表列出 4-6 条跨视频提炼的知识点或差异对比（标注来自哪个视频/UP主视角），格式为「**主题关键词**：具体对比与洞察」。
-
-**行动建议与延伸学习路线**
-给出 3 条可落地的实践建议或下一步研究方向。`;
-  const userMsg = (topic ? `关注主题：${topic}\n\n` : '') + `以下是待综合的 ${items.length} 条视频摘要：\n\n${blocks}`;
-  try {
-    const { content, model } = await callFreeSiliconFlowChat(env, [
-      { role: 'system', content: sys },
-      { role: 'user', content: userMsg },
-    ], 1500);
-    return jsonResponse({ ok: true, synthesis: content, model });
-  } catch (e) {
-    return errorResponse('跨视频综述生成失败：' + e.message, 502);
-  }
-}
-
-async function handleVideoChat(request, env) {
-  const body = await request.json().catch(() => ({}));
-  const title = String(body.title || '').trim();
-  const transcript = String(body.transcript || '').trim();
-  const summary = String(body.summary || '').trim();
-  const history = Array.isArray(body.messages) ? body.messages : [];
-
-  if (!transcript && !summary) {
-    return errorResponse('当前视频暂无转录或摘要内容，无法对话', 400);
-  }
-  if (history.length === 0) {
-    return errorResponse('请输入你要追问的问题', 400);
-  }
-
-  const contextSource = transcript || summary;
-  const { text: ctxText } = smartTrimText(contextSource, 5500);
-  const sysPrompt = `你是一位严谨的 B 站视频内容助手。请严格基于下面提供的视频标题、摘要与转录内容回答用户追问。
-要求：
-1. 用简洁清晰的中文回答，适当分点排版
-2. 只依据视频内容回答；若视频中未提及，请明确告知「视频中未提及该信息」，不要编造
-3. 回答精炼直接，切中要点
-
-【视频标题】${title || '未知'}
-【已有摘要】
-${summary.slice(0, 1500)}
-
-【视频转录节选】
-${ctxText}`;
-
-  const safeTurns = history.slice(-8).map(m => ({
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: String(m.content || '').slice(0, 1200),
-  }));
-
-  try {
-    const { content, model } = await callFreeSiliconFlowChat(
-      env,
-      [{ role: 'system', content: sysPrompt }, ...safeTurns],
-      1200
-    );
-    return jsonResponse({ ok: true, reply: content, model });
-  } catch (e) {
-    return errorResponse('AI 追问失败：' + e.message, 502);
-  }
-}
-
-// ═══════════════════════════════════════════════════════
-// Redesigned Frontend SPA (Editorial Light + Studio Dark)
-// ═══════════════════════════════════════════════════════
+import { handleFetch, handleScheduled } from './lib/backend.js';
 
 function generateFrontendPage() {
   return String.raw`<!DOCTYPE html>
@@ -2666,24 +958,32 @@ theme-button{flex-shrink:0}
         <p>个人视频知识库与 UP 主监控工作台</p>
       </div>
     </div>
+    <div class="seg" id="gateModeTabs" style="width:100%;margin-bottom:14px;display:none">
+      <button type="button" class="active" id="gateTabLogin" onclick="setGateMode('login')" style="flex:1">登录</button>
+      <button type="button" id="gateTabRegister" onclick="setGateMode('register')" style="flex:1">注册账号</button>
+    </div>
     <div class="field">
       <label>账号</label>
-      <input class="ctrl" id="gateUser" type="text" value="shiran" autocomplete="username" onkeydown="if(event.key==='Enter')document.getElementById('gatePass').focus()">
+      <input class="ctrl" id="gateUser" type="text" placeholder="请输入用户名" autocomplete="username" onkeydown="if(event.key==='Enter')document.getElementById('gatePass').focus()">
     </div>
     <div class="field">
       <label>密码</label>
-      <input class="ctrl" id="gatePass" type="password" placeholder="请输入管理员密码" autocomplete="current-password" onkeydown="if(event.key==='Enter')doGateLogin()">
+      <input class="ctrl" id="gatePass" type="password" placeholder="请输入密码（注册至少 6 位）" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitAuthGate()">
     </div>
-    <div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 18px;gap:10px">
+    <div class="field hidden" id="gateInviteWrap">
+      <label>白名单邀请码 <span style="font-weight:400;color:var(--muted)">（若用户名在白名单中可留空）</span></label>
+      <input class="ctrl" id="gateInvite" type="text" placeholder="请输入邀请码" onkeydown="if(event.key==='Enter')submitAuthGate()">
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 18px;gap:10px" id="gateRememberRow">
       <div>
         <div style="font-size:13px;font-weight:600;color:var(--text)">本机持久化登录</div>
         <div style="font-size:11.5px;color:var(--muted)">90 天免重登，活跃期间自动续期</div>
       </div>
       <label class="tog-switch"><input type="checkbox" id="gateRemember" checked><span class="tog-track"></span></label>
     </div>
-    <button class="btn btn-primary" style="width:100%;height:40px;font-size:14px" id="gateLoginBtn" onclick="doGateLogin()">登录进入工作台</button>
+    <button class="btn btn-primary" style="width:100%;height:40px;font-size:14px" id="gateLoginBtn" onclick="submitAuthGate()">登录进入工作台</button>
     <div class="sb-toast" id="gateToast"></div>
-    <div class="auth-note">已启用 HttpOnly 安全会话与单机持久登录保护</div>
+    <div class="auth-note" id="gateAuthNote">已启用多账号隔离与 HttpOnly 安全会话保护</div>
   </div>
 </div>
 
@@ -3139,7 +1439,7 @@ theme-button{flex-shrink:0}
           <div class="mon-aside">
             <div style="padding:4px 4px 8px">
               <div style="font-size:14.5px;font-weight:800;color:var(--text)">偏好与系统设置</div>
-              <div style="font-size:11.5px;color:var(--muted);margin-top:2px">按功能模块划分 · 自动同步云端 R2</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px">按功能模块划分 · 独立账号云端隔离</div>
             </div>
             <div class="mon-aside-scroll" id="settingsSideNav" style="margin-top:4px">
               <div class="set-side-card active" data-stab="general" onclick="switchSettingsTab('general')">
@@ -3147,6 +1447,20 @@ theme-button{flex-shrink:0}
                 <div class="set-side-info">
                   <div class="set-side-title">阅读与界面偏好</div>
                   <div class="set-side-sub">默认视图、字号、主题与侧边栏</div>
+                </div>
+              </div>
+              <div class="set-side-card" data-stab="ai" onclick="switchSettingsTab('ai')">
+                <div class="set-side-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"/></svg></div>
+                <div class="set-side-info">
+                  <div class="set-side-title">AI 与语音模型</div>
+                  <div class="set-side-sub">Base URL、API Key 与在线识别模型</div>
+                </div>
+              </div>
+              <div class="set-side-card" data-stab="smtp" onclick="switchSettingsTab('smtp')">
+                <div class="set-side-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M22 2L11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></div>
+                <div class="set-side-info">
+                  <div class="set-side-title">邮箱与 SMTP 配置</div>
+                  <div class="set-side-sub">发件服务器、授权码与连通测试</div>
                 </div>
               </div>
               <div class="set-side-card" data-stab="single" onclick="switchSettingsTab('single')">
@@ -3160,7 +1474,7 @@ theme-button{flex-shrink:0}
                 <div class="set-side-ic"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg></div>
                 <div class="set-side-info">
                   <div class="set-side-title">定时监控与巡检计划</div>
-                  <div class="set-side-sub">Shy Cron 调度、UP主与扫描窗口</div>
+                  <div class="set-side-sub">Cloudflare Cron 调度、UP主与窗口</div>
                 </div>
               </div>
               <div class="set-side-card" data-stab="briefing" onclick="switchSettingsTab('briefing')">
@@ -3173,8 +1487,15 @@ theme-button{flex-shrink:0}
               <div class="set-side-card" data-stab="data" onclick="switchSettingsTab('data')">
                 <div class="set-side-ic"><svg class="ic" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></div>
                 <div class="set-side-info">
-                  <div class="set-side-title">分类库与系统数据维护</div>
-                  <div class="set-side-sub">三大分类夹、R2 状态与缓存清理</div>
+                  <div class="set-side-title">分类库、密码与数据</div>
+                  <div class="set-side-sub">三大分类夹、改密、存储与备份</div>
+                </div>
+              </div>
+              <div class="set-side-card hidden" id="settingsTabAdmin" data-stab="admin" onclick="switchSettingsTab('admin')">
+                <div class="set-side-ic"><svg class="ic" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div>
+                <div class="set-side-info">
+                  <div class="set-side-title">账户与权限管理</div>
+                  <div class="set-side-sub">注册白/黑名单、成员与权限分配</div>
                 </div>
               </div>
             </div>
@@ -3474,7 +1795,7 @@ theme-button{flex-shrink:0}
                 <div class="m-section" style="background:var(--surface)">
                   <div class="m-sec-head" style="margin-bottom:0">
                     <div>
-                      <div class="m-sec-title">Cloudflare R2 云端存储与本地缓存</div>
+                      <div class="m-sec-title">云端存储后端与本地缓存</div>
                       <div class="m-sec-sub" id="sysStatsBadge">读取系统状态中...</div>
                     </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -3482,6 +1803,20 @@ theme-button{flex-shrink:0}
                       <button class="btn btn-sm" type="button" onclick="exportLibraryBackupJson()">导出分类与收藏备份 JSON</button>
                     </div>
                   </div>
+                </div>
+
+                <div class="m-section" style="background:var(--surface)">
+                  <div class="m-sec-head">
+                    <div>
+                      <div class="m-sec-title">修改当前账号密码</div>
+                      <div class="m-sec-sub">修改密码后将自动刷新本机安全会话令牌</div>
+                    </div>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field"><label>原密码</label><input class="ctrl" id="ownOldPass" type="password" placeholder="输入原密码"></div>
+                    <div class="field"><label>新密码（至少 6 位）</label><input class="ctrl" id="ownNewPass" type="password" placeholder="输入新密码"></div>
+                  </div>
+                  <div style="margin-top:12px"><button class="btn btn-sm" type="button" onclick="changeOwnPassword()">确认修改密码</button></div>
                 </div>
 
                 <div class="m-section" style="background:var(--surface);margin-bottom:0">
@@ -3492,6 +1827,184 @@ theme-button{flex-shrink:0}
                     </div>
                     <button class="btn btn-sm" style="color:var(--err);border-color:var(--err-border)" type="button" onclick="doLogout()">退出当前设备登录</button>
                   </div>
+                </div>
+              </div>
+
+              <!-- SUB-PANE: AI & STT MODEL CONFIG -->
+              <div class="settings-pane hidden" id="setPane-ai">
+                <div class="page-toolbar">
+                  <div class="pt-left">
+                    <h2>AI 总结与语音转文字配置</h2>
+                    <p>在线配置 OpenAI 兼容接口的 Base URL 与 API Key，支持一键识别可用模型</p>
+                  </div>
+                  <div class="pt-actions">
+                    <button class="btn btn-brand" type="button" id="saveAiBtn" onclick="saveAiSmtpSettings('ai')">保存 AI 配置</button>
+                  </div>
+                </div>
+                <div class="m-section hidden" id="aiPermBanner" style="background:var(--surface)">
+                  <div style="font-size:13px;color:var(--warn);font-weight:600">当前账号未被管理员授予「自定义 AI 接口」权限，将使用系统默认模型配额。</div>
+                </div>
+                <div class="m-section" style="background:var(--surface)">
+                  <div class="m-sec-head">
+                    <div>
+                      <div class="m-sec-title">大语言模型（AI 总结 / 追问 / 跨视频综述）</div>
+                      <div class="m-sec-sub">兼容 SiliconFlow、OpenAI、DeepSeek、OpenRouter、OneAPI 等标准接口</div>
+                    </div>
+                    <button class="btn btn-sm" type="button" id="discoverLlmBtn" onclick="discoverModelsFor('llm')">识别可用模型</button>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field"><label>LLM Base URL</label><input class="ctrl" id="cfgLlmBaseUrl" placeholder="https://api.siliconflow.cn/v1"></div>
+                    <div class="field"><label>LLM API Key</label><input class="ctrl" id="cfgLlmApiKey" type="password" placeholder="sk-...（留空保持原密钥）"></div>
+                    <div class="field" style="grid-column:1/-1">
+                      <label>选择或填写总结模型</label>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap">
+                        <input class="ctrl" id="cfgLlmModel" style="flex:1;min-width:220px" placeholder="Qwen/Qwen2.5-7B-Instruct">
+                        <select class="ctrl" id="cfgLlmModelSelect" style="width:240px" onchange="if(this.value)document.getElementById('cfgLlmModel').value=this.value">
+                          <option value="">点击右上角「识别可用模型」加载...</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="m-section" style="background:var(--surface);margin-bottom:0">
+                  <div class="m-sec-head">
+                    <div>
+                      <div class="m-sec-title">语音转文字模型（STT · 无字幕视频自动转录）</div>
+                      <div class="m-sec-sub">兼容 SiliconFlow SenseVoiceSmall、Groq Whisper、OpenAI Whisper</div>
+                    </div>
+                    <button class="btn btn-sm" type="button" id="discoverSttBtn" onclick="discoverModelsFor('stt')">识别语音模型</button>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field"><label>STT Base URL</label><input class="ctrl" id="cfgSttBaseUrl" placeholder="https://api.siliconflow.cn/v1"></div>
+                    <div class="field"><label>STT API Key</label><input class="ctrl" id="cfgSttApiKey" type="password" placeholder="sk-...（留空保持原密钥）"></div>
+                    <div class="field" style="grid-column:1/-1">
+                      <label>选择或填写语音转录模型</label>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap">
+                        <input class="ctrl" id="cfgSttModel" style="flex:1;min-width:220px" placeholder="FunAudioLLM/SenseVoiceSmall">
+                        <select class="ctrl" id="cfgSttModelSelect" style="width:240px" onchange="if(this.value)document.getElementById('cfgSttModel').value=this.value">
+                          <option value="">点击右上角「识别语音模型」加载...</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- SUB-PANE: SMTP CONFIG -->
+              <div class="settings-pane hidden" id="setPane-smtp">
+                <div class="page-toolbar">
+                  <div class="pt-left">
+                    <h2>邮箱与 SMTP 投递配置</h2>
+                    <p>通过 Cloudflare Workers 原生 TCP Socket 直连 SMTP 发信，无需外部中转或 GitHub</p>
+                  </div>
+                  <div class="pt-actions">
+                    <button class="btn btn-sm" type="button" id="testSmtpBtn" onclick="sendTestSmtpEmail()">发送测试邮件</button>
+                    <button class="btn btn-brand" type="button" id="saveSmtpBtn" onclick="saveAiSmtpSettings('smtp')">保存 SMTP 配置</button>
+                  </div>
+                </div>
+                <div class="m-section hidden" id="smtpPermBanner" style="background:var(--surface)">
+                  <div style="font-size:13px;color:var(--warn);font-weight:600">当前账号未被管理员授予「自定义 SMTP」权限，发信将使用系统默认邮箱通道。</div>
+                </div>
+                <div class="m-section" style="background:var(--surface);margin-bottom:0">
+                  <div class="form-grid">
+                    <div class="field"><label>SMTP 服务器主机</label><input class="ctrl" id="cfgSmtpHost" placeholder="如 smtp.qq.com 或 smtp.163.com"></div>
+                    <div class="field"><label>端口</label><input class="ctrl" id="cfgSmtpPort" type="number" value="465" placeholder="465"></div>
+                    <div class="field">
+                      <label>加密方式</label>
+                      <select class="ctrl" id="cfgSmtpSecure">
+                        <option value="ssl">SSL / TLS (端口 465)</option>
+                        <option value="starttls">STARTTLS (端口 587)</option>
+                        <option value="none">不加密 (端口 25)</option>
+                      </select>
+                    </div>
+                    <div class="field"><label>SMTP 登录账号</label><input class="ctrl" id="cfgSmtpUser" placeholder="example@qq.com"></div>
+                    <div class="field"><label>SMTP 密码 / 授权码</label><input class="ctrl" id="cfgSmtpPass" type="password" placeholder="授权码（留空保持原密码）"></div>
+                    <div class="field"><label>发件人邮箱（留空同账号）</label><input class="ctrl" id="cfgSmtpFrom" placeholder="example@qq.com"></div>
+                    <div class="field"><label>发件人显示名称</label><input class="ctrl" id="cfgSmtpFromName" placeholder="Bilibili AI Summary"></div>
+                    <div class="field"><label>默认收件人邮箱</label><input class="ctrl" id="cfgSmtpTo" placeholder="receiver@example.com"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- SUB-PANE: ADMIN ACCOUNT & PERMISSION MANAGEMENT -->
+              <div class="settings-pane hidden" id="setPane-admin">
+                <div class="page-toolbar">
+                  <div class="pt-left">
+                    <h2>管理员后台 · 账户与权限中心</h2>
+                    <p>管理多账户登录、注册方式（关闭/开放/白名单/黑名单）及细粒度操作权限</p>
+                  </div>
+                  <div class="pt-actions">
+                    <button class="btn btn-brand" type="button" onclick="saveAdminAuthConfig()">保存注册策略</button>
+                  </div>
+                </div>
+
+                <div class="m-section" style="background:var(--surface)">
+                  <div class="m-sec-head">
+                    <div>
+                      <div class="m-sec-title">注册方式与准入名单</div>
+                      <div class="m-sec-sub">随时切换关闭注册、开放注册、白名单制或黑名单制</div>
+                    </div>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field">
+                      <label>当前注册模式</label>
+                      <select class="ctrl" id="admRegMode">
+                        <option value="closed">关闭注册（仅管理员后台创建）</option>
+                        <option value="open">开放注册（所有人可自由注册）</option>
+                        <option value="whitelist">白名单制（仅白名单账号或邀请码可注册）</option>
+                        <option value="blacklist">黑名单制（开放注册但拦截黑名单）</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>新用户默认 UP 主监控上限（0 为不限）</label>
+                      <input class="ctrl" id="admDefMaxUps" type="number" min="0" max="500" value="30">
+                    </div>
+                    <div class="field">
+                      <label>白名单列表（每行一个用户名或邀请码）</label>
+                      <textarea class="ctrl" id="admWhitelist" rows="3" placeholder="alice&#10;vip2026"></textarea>
+                    </div>
+                    <div class="field">
+                      <label>黑名单列表（每行一个禁用用户名或关键词）</label>
+                      <textarea class="ctrl" id="admBlacklist" rows="3" placeholder="spam&#10;testuser"></textarea>
+                    </div>
+                  </div>
+                  <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px">
+                    <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="admDefCustomAi" checked> 默认允许自定义 AI/STT</label>
+                    <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="admDefCustomSmtp" checked> 默认允许自定义 SMTP</label>
+                    <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="admDefSysAi"> 默认允许使用系统 AI 配额</label>
+                    <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="admDefSysSmtp"> 默认允许使用系统 SMTP</label>
+                    <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="admDefCron" checked> 默认允许定时监控</label>
+                    <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="admDefBatch" checked> 默认允许跨视频综述</label>
+                  </div>
+                </div>
+
+                <div class="m-section" style="background:var(--surface)">
+                  <div class="m-sec-head">
+                    <div>
+                      <div class="m-sec-title">手动创建新账号</div>
+                      <div class="m-sec-sub">直接为指定成员分配账号与初始密码</div>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                    <input class="ctrl" id="admNewUser" style="width:170px" placeholder="用户名 (英文/数字)">
+                    <input class="ctrl" id="admNewPass" type="password" style="width:170px" placeholder="初始密码 (至少6位)">
+                    <select class="ctrl" id="admNewRole" style="width:130px">
+                      <option value="user">普通用户</option>
+                      <option value="admin">管理员</option>
+                    </select>
+                    <button class="btn btn-brand" type="button" onclick="createAdminUser()">创建账号</button>
+                  </div>
+                </div>
+
+                <div class="m-section" style="background:var(--surface);margin-bottom:0">
+                  <div class="m-sec-head">
+                    <div>
+                      <div class="m-sec-title">已注册成员与权限分配</div>
+                      <div class="m-sec-sub" id="admUserCount">加载成员列表中...</div>
+                    </div>
+                    <button class="btn btn-sm" type="button" onclick="loadAdminPanel()">刷新列表</button>
+                  </div>
+                  <div id="admUserList" style="display:flex;flex-direction:column;gap:10px"></div>
                 </div>
               </div>
             </div>
@@ -4025,6 +2538,11 @@ const SVG_TRASH_SM = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none
 
 // ── Global App State ──
 let authUser = '';
+let currentUserRole = 'user';
+let currentUserPerms = {};
+let gateMode = 'login';
+let gateRegMode = 'closed';
+function userLsKey(base) { return base + ':' + (authUser || 'anon'); }
 let currentRoute = 'summary'; // summary | monitor | watch-later | favorites | history | folder
 let activeFolderId = '';
 let folderViewTab = 'summaries';
@@ -4148,9 +2666,60 @@ function handleAuthExpired() {
   localStorage.removeItem(LS_AUTH);
   localStorage.removeItem(LS_USER);
   authUser = '';
+  currentUserRole = 'user';
+  currentUserPerms = {};
+  jobsMemCache = null;
   monitorPageBooted = false;
   document.getElementById('appShell').classList.add('hidden');
   document.getElementById('authGate').classList.remove('hidden');
+}
+
+function setGateMode(mode) {
+  gateMode = mode === 'register' ? 'register' : 'login';
+  const tL = document.getElementById('gateTabLogin');
+  const tR = document.getElementById('gateTabRegister');
+  const inv = document.getElementById('gateInviteWrap');
+  const rem = document.getElementById('gateRememberRow');
+  const btn = document.getElementById('gateLoginBtn');
+  if (tL) tL.classList.toggle('active', gateMode === 'login');
+  if (tR) tR.classList.toggle('active', gateMode === 'register');
+  if (inv) inv.classList.toggle('hidden', !(gateMode === 'register' && gateRegMode === 'whitelist'));
+  if (rem) rem.classList.toggle('hidden', gateMode === 'register');
+  if (btn) btn.textContent = gateMode === 'register' ? '注册并进入工作台' : '登录进入工作台';
+}
+
+function submitAuthGate() {
+  if (gateMode === 'register') return doGateRegister();
+  return doGateLogin();
+}
+
+async function doGateRegister() {
+  const username = document.getElementById('gateUser').value.trim();
+  const password = document.getElementById('gatePass').value;
+  const invite_code = (document.getElementById('gateInvite')?.value || '').trim();
+  const btn = document.getElementById('gateLoginBtn');
+  if (!username || password.length < 6) { showToast('gateToast', '请输入用户名且密码至少 6 位', 'err'); return; }
+  btn.disabled = true; btn.textContent = '注册中...';
+  try {
+    const r = await fetch('/api/auth/register', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password, invite_code }),
+    });
+    const d = await r.json();
+    if (!r.ok) { showToast('gateToast', d.error || '注册失败', 'err'); return; }
+    if (d.token) localStorage.setItem(LS_AUTH, d.token);
+    localStorage.setItem(LS_USER, d.username || username);
+    document.getElementById('gatePass').value = '';
+    enterAuthenticatedApp(d.username || username, d.role, d.permissions);
+    toast('注册成功，欢迎使用！');
+  } catch (e) {
+    showToast('gateToast', '网络错误：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = gateMode === 'register' ? '注册并进入工作台' : '登录进入工作台';
+  }
 }
 
 async function doGateLogin() {
@@ -4172,12 +2741,12 @@ async function doGateLogin() {
     if (d.token) localStorage.setItem(LS_AUTH, d.token);
     localStorage.setItem(LS_USER, d.username || username);
     document.getElementById('gatePass').value = '';
-    enterAuthenticatedApp(d.username || username);
+    enterAuthenticatedApp(d.username || username, d.role, d.permissions);
     toast(remember ? '登录成功（本机已开启 90 天持久免重登）' : '登录成功');
   } catch (e) {
     showToast('gateToast', '网络错误：' + e.message, 'err');
   } finally {
-    btn.disabled = false; btn.textContent = '登录进入工作台';
+    btn.disabled = false; btn.textContent = gateMode === 'register' ? '注册并进入工作台' : '登录进入工作台';
   }
 }
 
@@ -4186,6 +2755,9 @@ async function doLogout() {
   localStorage.removeItem(LS_AUTH);
   localStorage.removeItem(LS_USER);
   authUser = '';
+  currentUserRole = 'user';
+  currentUserPerms = {};
+  jobsMemCache = null;
   monitorPageBooted = false;
   lastRenderedFeedKey = '';
   lastRenderedFeedSig = '';
@@ -4197,8 +2769,20 @@ async function doLogout() {
   toast('已安全退出当前设备');
 }
 
-function enterAuthenticatedApp(username) {
-  authUser = username || 'shiran';
+function enterAuthenticatedApp(username, role, perms) {
+  const prevUser = authUser;
+  authUser = username || 'default';
+  currentUserRole = role || 'user';
+  currentUserPerms = perms || {};
+  if (prevUser !== authUser) {
+    jobsMemCache = null;
+    libraryState = loadLocalLibrary();
+    monitorConfig = { enabled: false, schedule_mode: 'times', times_cst: ['08:00', '20:00'], cron_utc: '0 0,12 * * *', up_list: [], email_style: 'editorial', merge_emails: true, smtp_to: '', check_window_hours: 72, max_videos_per_run: 5 };
+    feedMemCache.clear();
+  }
+  const admTab = document.getElementById('settingsTabAdmin');
+  if (admTab) admTab.classList.toggle('hidden', currentUserRole !== 'admin');
+
   document.getElementById('railUserName').textContent = authUser;
   document.getElementById('railUserAva').textContent = authUser.slice(0, 1).toUpperCase();
   document.getElementById('authGate').classList.add('hidden');
@@ -4217,11 +2801,27 @@ function enterAuthenticatedApp(username) {
   });
 }
 
+async function loadRegisterInfo() {
+  try {
+    const r = await fetch('/api/auth/register-info');
+    const d = await r.json();
+    gateRegMode = d?.register_mode || 'closed';
+    const tabs = document.getElementById('gateModeTabs');
+    const note = document.getElementById('gateAuthNote');
+    if (tabs) tabs.style.display = gateRegMode === 'closed' ? 'none' : 'flex';
+    if (note) {
+      const labels = { closed: '当前仅限管理员分配账号登录', open: '已开放自由注册 · 各账号数据完全隔离', whitelist: '当前为白名单注册制 · 需白名单或邀请码', blacklist: '已开放注册（黑名单限制）· 各账号数据完全隔离' };
+      note.textContent = labels[gateRegMode] || note.textContent;
+    }
+    setGateMode(gateMode);
+  } catch {}
+}
+
 async function bootstrapAuth() {
+  loadRegisterInfo();
   const cachedUser = localStorage.getItem(LS_USER) || '';
   const cachedTok = getAuthToken();
   if (cachedUser && cachedTok) {
-    // Optimistic zero-flicker enter on trusted device, verified/renewed silently right away
     enterAuthenticatedApp(cachedUser);
   }
   try {
@@ -4229,8 +2829,8 @@ async function bootstrapAuth() {
     const d = await r.json();
     if (d && d.authenticated) {
       if (d.token) localStorage.setItem(LS_AUTH, d.token);
-      localStorage.setItem(LS_USER, d.username || 'shiran');
-      if (!authUser) enterAuthenticatedApp(d.username || 'shiran');
+      localStorage.setItem(LS_USER, d.username || cachedUser);
+      enterAuthenticatedApp(d.username, d.role, d.permissions);
     } else {
       handleAuthExpired();
       setTimeout(() => { const p = document.getElementById('gatePass'); if (p) p.focus(); }, 60);
@@ -4482,8 +3082,8 @@ document.addEventListener('keydown', (e) => {
 // ── 3-Scope Library State (摘要分类 / UP主分类 / 收藏文件夹 + Watch Later + Favorites) ──
 function normLocalLib(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const sf = Array.isArray(src.summary_folders) && src.summary_folders.length ? src.summary_folders : (Array.isArray(src.folders) && src.folders.length ? src.folders : DEFAULT_SUMMARY_FOLDERS.map(f => ({ ...f })));
-  const uf = Array.isArray(src.up_folders) && src.up_folders.length ? src.up_folders : DEFAULT_UP_FOLDERS.map(f => ({ ...f }));
+  const sf = Array.isArray(src.summary_folders) ? src.summary_folders : (Array.isArray(src.folders) ? src.folders : DEFAULT_SUMMARY_FOLDERS.map(f => ({ ...f })));
+  const uf = Array.isArray(src.up_folders) ? src.up_folders : DEFAULT_UP_FOLDERS.map(f => ({ ...f }));
   const ff = Array.isArray(src.fav_folders) && src.fav_folders.length ? src.fav_folders : DEFAULT_FAV_FOLDERS.map(f => ({ ...f }));
   return {
     folders: sf,
@@ -4498,7 +3098,7 @@ function normLocalLib(raw) {
   };
 }
 function loadLocalLibrary() {
-  try { return normLocalLib(JSON.parse(localStorage.getItem(LS_LIBRARY) || 'null')); }
+  try { return normLocalLib(JSON.parse(localStorage.getItem(userLsKey(LS_LIBRARY)) || 'null')); }
   catch { return normLocalLib(null); }
 }
 function getScopeFolders(scope) {
@@ -4520,11 +3120,11 @@ function getFolderById(id, scope) {
 
 function saveLibraryLocalAndCloud() {
   libraryState.folders = libraryState.summary_folders;
-  try { localStorage.setItem(LS_LIBRARY, JSON.stringify(libraryState)); } catch {}
+  try { localStorage.setItem(userLsKey(LS_LIBRARY), JSON.stringify(libraryState)); } catch {}
   updateNavBadges();
   renderRailFolders();
   const hint = document.getElementById('librarySyncHint');
-  if (hint) hint.textContent = '正在同步至云端 R2...';
+  if (hint) hint.textContent = '正在同步至云端...';
   clearTimeout(librarySyncTimer);
   librarySyncTimer = setTimeout(async () => {
     try {
@@ -4533,7 +3133,7 @@ function saveLibraryLocalAndCloud() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ library: libraryState }),
       });
-      if (hint) hint.textContent = r.ok ? '已同步至 Cloudflare R2' : '本地已保存（云端稍后重试）';
+      if (hint) hint.textContent = r.ok ? '已同步至云端' : '本地已保存（云端稍后重试）';
     } catch { if (hint) hint.textContent = '本地已保存'; }
   }, 450);
 }
@@ -4545,7 +3145,7 @@ async function syncLibraryFromR2() {
     const d = await r.json();
     if (!d || !d.library) return;
     const remote = normLocalLib(d.library);
-    const localHas = Boolean(localStorage.getItem(LS_LIBRARY));
+    const localHas = Boolean(localStorage.getItem(userLsKey(LS_LIBRARY)));
     if (!localHas) {
       libraryState = remote;
     } else {
@@ -4566,7 +3166,7 @@ async function syncLibraryFromR2() {
       libraryState.watch_later = mergeVids(remote.watch_later, libraryState.watch_later);
       libraryState.favorites = mergeVids(remote.favorites, libraryState.favorites);
     }
-    try { localStorage.setItem(LS_LIBRARY, JSON.stringify(libraryState)); } catch {}
+    try { localStorage.setItem(userLsKey(LS_LIBRARY), JSON.stringify(libraryState)); } catch {}
     refreshAllLibraryViews();
   } catch {}
 }
@@ -4617,7 +3217,7 @@ let selectedWsFolder = '';
 function getJobs() {
   if (jobsMemCache) return jobsMemCache;
   try {
-    jobsMemCache = JSON.parse(localStorage.getItem(LS_JOBS) || '[]').map(j => ({ ...j, status: normStatus(j.status) }));
+    jobsMemCache = JSON.parse(localStorage.getItem(userLsKey(LS_JOBS)) || '[]').map(j => ({ ...j, status: normStatus(j.status) }));
   } catch {
     jobsMemCache = [];
   }
@@ -4634,7 +3234,7 @@ function saveJobs(jobs, skipSync) {
   if (currentRoute === 'folder' && activeFolderId) renderFolderSummaries(activeFolderId);
   // Defer heavy JSON.stringify + localStorage write off the interactive click frame
   setTimeout(() => {
-    try { localStorage.setItem(LS_JOBS, JSON.stringify(jobsMemCache)); } catch {}
+    try { localStorage.setItem(userLsKey(LS_JOBS), JSON.stringify(jobsMemCache)); } catch {}
     if (!skipSync && authUser) {
       apiFetch('/api/history', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jobs: jobsMemCache.slice(0, 100) }) }).catch(() => {});
     }
@@ -4844,7 +3444,7 @@ function renderRailFolders() {
 
 // ── User Preferences & Settings Secondary Page (#/settings) ──
 function getUserPrefs() {
-  try { return { ...DEFAULT_PREFS, ...JSON.parse(localStorage.getItem(LS_PREFS) || '{}') }; }
+  try { return { ...DEFAULT_PREFS, ...JSON.parse(localStorage.getItem(userLsKey(LS_PREFS)) || '{}') }; }
   catch { return { ...DEFAULT_PREFS }; }
 }
 function adjustFontSizeTo(px) {
@@ -4875,25 +3475,32 @@ function openSettingsModal(tab) {
 }
 function switchSettingsTab(tab) {
   const aliasMap = { schedule: 'monitor', email: 'briefing' };
-  const cleanTab = aliasMap[tab] || (['general', 'single', 'monitor', 'briefing', 'data'].includes(tab) ? tab : 'general');
+  const allowed = ['general', 'ai', 'smtp', 'single', 'monitor', 'briefing', 'data'];
+  if (currentUserRole === 'admin') allowed.push('admin');
+  const cleanTab = aliasMap[tab] || (allowed.includes(tab) ? tab : 'general');
   activeSettingsTab = cleanTab;
   document.querySelectorAll('#settingsSideNav .set-side-card').forEach(el => {
     el.classList.toggle('active', el.dataset.stab === cleanTab);
   });
-  ['general', 'single', 'monitor', 'briefing', 'data'].forEach(k => {
+  ['general', 'ai', 'smtp', 'single', 'monitor', 'briefing', 'data', 'admin'].forEach(k => {
     const pane = document.getElementById('setPane-' + k);
     if (pane) pane.classList.toggle('hidden', k !== cleanTab);
   });
   const tabTitles = {
     general: '阅读与界面偏好',
+    ai: 'AI 与语音模型配置',
+    smtp: '邮箱与 SMTP 投递配置',
     single: '单条摘要与邮件策略',
     monitor: '定时监控与巡检计划',
     briefing: '日报邮件样式与预览',
-    data: '分类库与系统数据维护',
+    data: '分类库、密码与数据维护',
+    admin: '管理员后台 · 账户与权限中心',
   };
   document.getElementById('topbarSub').textContent = tabTitles[cleanTab] || '';
+  if (cleanTab === 'ai' || cleanTab === 'smtp') loadAiSmtpSettings();
   if (cleanTab === 'briefing') renderEmailPreview();
   if (cleanTab === 'data') { renderSettingsFolderCards(); refreshSettingsDataStats(); }
+  if (cleanTab === 'admin' && currentUserRole === 'admin') loadAdminPanel();
 }
 async function loadSettingsPage(tab) {
   const p = getUserPrefs();
@@ -4940,9 +3547,311 @@ async function refreshSettingsDataStats() {
   if (!badge) return;
   badge.textContent = '正在读取系统状态...';
   try {
-    const s = await fetch('/api/stats').then(r => r.json());
-    badge.textContent = '存储引擎: ' + String(s.mode || 'r2').toUpperCase() + ' · 云端待处理任务 ' + (s.pending_jobs || 0) + ' 条 · 云端已归档结果 ' + (s.completed_jobs || 0) + ' 条 · 本地历史记录 ' + getJobs().length + ' 条';
+    const s = await apiFetch('/api/stats').then(r => r.json());
+    badge.textContent = '存储引擎: ' + String(s.storage_driver || s.mode || 'none').toUpperCase() + ' · 云端待处理任务 ' + (s.pending_jobs || 0) + ' 条 · 云端已归档结果 ' + (s.completed_jobs || 0) + ' 条 · 本地历史记录 ' + getJobs().length + ' 条';
   } catch { badge.textContent = '状态读取失败'; }
+}
+
+// ── AI / STT & SMTP User Settings ──
+async function loadAiSmtpSettings() {
+  try {
+    const r = await apiFetch('/api/user/settings');
+    const d = await r.json();
+    if (!r.ok || !d.settings) return;
+    const ai = d.settings.ai || {};
+    const smtp = d.settings.smtp || {};
+    const perms = d.permissions || currentUserPerms || {};
+    currentUserPerms = perms;
+
+    const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
+    setV('cfgLlmBaseUrl', ai.llm_base_url || 'https://api.siliconflow.cn/v1');
+    setV('cfgLlmApiKey', ai.llm_api_key || '');
+    setV('cfgLlmModel', ai.llm_model || '');
+    setV('cfgSttBaseUrl', ai.stt_base_url || 'https://api.siliconflow.cn/v1');
+    setV('cfgSttApiKey', ai.stt_api_key || '');
+    setV('cfgSttModel', ai.stt_model || '');
+
+    setV('cfgSmtpHost', smtp.host || '');
+    setV('cfgSmtpPort', smtp.port || 465);
+    setV('cfgSmtpSecure', smtp.secure || 'ssl');
+    setV('cfgSmtpUser', smtp.user || '');
+    setV('cfgSmtpPass', smtp.pass || '');
+    setV('cfgSmtpFrom', smtp.from || '');
+    setV('cfgSmtpFromName', smtp.from_name || 'Bilibili AI Summary');
+    setV('cfgSmtpTo', smtp.to || '');
+
+    const canAi = Boolean(perms.can_custom_ai || currentUserRole === 'admin');
+    const canSmtp = Boolean(perms.can_custom_smtp || currentUserRole === 'admin');
+    const aiBanner = document.getElementById('aiPermBanner');
+    const smtpBanner = document.getElementById('smtpPermBanner');
+    if (aiBanner) aiBanner.classList.toggle('hidden', canAi);
+    if (smtpBanner) smtpBanner.classList.toggle('hidden', canSmtp);
+    ['saveAiBtn', 'discoverLlmBtn', 'discoverSttBtn'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = !canAi; });
+    const saveSmtp = document.getElementById('saveSmtpBtn');
+    if (saveSmtp) saveSmtp.disabled = !canSmtp;
+    syncAllCustomSelects();
+  } catch {}
+}
+
+async function saveAiSmtpSettings(scope) {
+  const payload = {};
+  if (scope === 'ai') {
+    payload.ai = {
+      llm_base_url: document.getElementById('cfgLlmBaseUrl').value.trim(),
+      llm_api_key: document.getElementById('cfgLlmApiKey').value.trim(),
+      llm_model: document.getElementById('cfgLlmModel').value.trim(),
+      stt_base_url: document.getElementById('cfgSttBaseUrl').value.trim(),
+      stt_api_key: document.getElementById('cfgSttApiKey').value.trim(),
+      stt_model: document.getElementById('cfgSttModel').value.trim(),
+    };
+  } else {
+    payload.smtp = {
+      host: document.getElementById('cfgSmtpHost').value.trim(),
+      port: parseInt(document.getElementById('cfgSmtpPort').value || '465', 10) || 465,
+      secure: document.getElementById('cfgSmtpSecure').value || 'ssl',
+      user: document.getElementById('cfgSmtpUser').value.trim(),
+      pass: document.getElementById('cfgSmtpPass').value.trim(),
+      from: document.getElementById('cfgSmtpFrom').value.trim(),
+      from_name: document.getElementById('cfgSmtpFromName').value.trim(),
+      to: document.getElementById('cfgSmtpTo').value.trim(),
+    };
+  }
+  try {
+    const r = await apiFetch('/api/user/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '保存失败', true); return; }
+    toast(scope === 'ai' ? 'AI 与语音配置已保存' : 'SMTP 邮箱配置已保存');
+    loadAiSmtpSettings();
+  } catch (e) { toast('保存失败：' + e.message, true); }
+}
+
+async function discoverModelsFor(kind) {
+  const isStt = kind === 'stt';
+  const baseUrl = document.getElementById(isStt ? 'cfgSttBaseUrl' : 'cfgLlmBaseUrl').value.trim();
+  const apiKey = document.getElementById(isStt ? 'cfgSttApiKey' : 'cfgLlmApiKey').value.trim();
+  const btn = document.getElementById(isStt ? 'discoverSttBtn' : 'discoverLlmBtn');
+  const sel = document.getElementById(isStt ? 'cfgSttModelSelect' : 'cfgLlmModelSelect');
+  const inp = document.getElementById(isStt ? 'cfgSttModel' : 'cfgLlmModel');
+  if (!baseUrl) { toast('请先填写 Base URL', true); return; }
+  btn.disabled = true; btn.textContent = '识别中...';
+  try {
+    const r = await apiFetch('/api/ai/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, base_url: baseUrl, api_key: apiKey }),
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '识别失败', true); return; }
+    const models = d.models || [];
+    if (!models.length) { toast('接口未返回可用模型', true); return; }
+    sel.innerHTML = '<option value="">已识别 ' + models.length + ' 个模型，点击选择...</option>' +
+      models.map(m => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('');
+    if (inp.value && models.includes(inp.value)) sel.value = inp.value;
+    syncAllCustomSelects();
+    toast('成功识别 ' + models.length + ' 个模型');
+  } catch (e) {
+    toast('识别模型异常：' + e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = isStt ? '识别语音模型' : '识别可用模型';
+  }
+}
+
+async function sendTestSmtpEmail() {
+  const btn = document.getElementById('testSmtpBtn');
+  const smtp = {
+    host: document.getElementById('cfgSmtpHost').value.trim(),
+    port: parseInt(document.getElementById('cfgSmtpPort').value || '465', 10) || 465,
+    secure: document.getElementById('cfgSmtpSecure').value || 'ssl',
+    user: document.getElementById('cfgSmtpUser').value.trim(),
+    pass: document.getElementById('cfgSmtpPass').value.trim(),
+    from: document.getElementById('cfgSmtpFrom').value.trim(),
+    from_name: document.getElementById('cfgSmtpFromName').value.trim(),
+    to: document.getElementById('cfgSmtpTo').value.trim(),
+  };
+  btn.disabled = true; btn.textContent = '发送测试中...';
+  try {
+    const r = await apiFetch('/api/email/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ smtp, to: smtp.to }),
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '发送失败', true); return; }
+    toast('测试邮件已发送至 ' + (d.to || []).join(', '));
+  } catch (e) {
+    toast('发送异常：' + e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = '发送测试邮件';
+  }
+}
+
+async function changeOwnPassword() {
+  const old_password = document.getElementById('ownOldPass').value;
+  const new_password = document.getElementById('ownNewPass').value;
+  if (!old_password || new_password.length < 6) { toast('请输入原密码且新密码至少 6 位', true); return; }
+  try {
+    const r = await apiFetch('/api/auth/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ old_password, new_password }),
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '修改失败', true); return; }
+    document.getElementById('ownOldPass').value = '';
+    document.getElementById('ownNewPass').value = '';
+    toast('密码已更新');
+  } catch (e) { toast('修改失败：' + e.message, true); }
+}
+
+// ── Admin User & Registration Management ──
+let adminUsersCache = [];
+async function loadAdminPanel() {
+  if (currentUserRole !== 'admin') return;
+  try {
+    const r = await apiFetch('/api/admin/users');
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '加载管理后台失败', true); return; }
+    const cfg = d.auth_config || {};
+    document.getElementById('admRegMode').value = cfg.register_mode || 'closed';
+    document.getElementById('admWhitelist').value = (cfg.whitelist || []).join('\n');
+    document.getElementById('admBlacklist').value = (cfg.blacklist || []).join('\n');
+    const dp = cfg.default_permissions || {};
+    document.getElementById('admDefMaxUps').value = dp.max_ups ?? 30;
+    document.getElementById('admDefCustomAi').checked = dp.can_custom_ai !== false;
+    document.getElementById('admDefCustomSmtp').checked = dp.can_custom_smtp !== false;
+    document.getElementById('admDefSysAi').checked = Boolean(dp.can_use_system_ai);
+    document.getElementById('admDefSysSmtp').checked = Boolean(dp.can_use_system_smtp);
+    document.getElementById('admDefCron').checked = dp.can_schedule_cron !== false;
+    document.getElementById('admDefBatch').checked = dp.can_batch_summarize !== false;
+    syncAllCustomSelects();
+
+    adminUsersCache = d.users || [];
+    const cntEl = document.getElementById('admUserCount');
+    if (cntEl) cntEl.textContent = '共 ' + adminUsersCache.length + ' 个成员账号 · 存储引擎: ' + String(d.storage_driver || 'none').toUpperCase();
+    renderAdminUserList();
+  } catch (e) { toast('加载管理数据异常：' + e.message, true); }
+}
+
+function renderAdminUserList() {
+  const box = document.getElementById('admUserList');
+  if (!box) return;
+  if (!adminUsersCache.length) {
+    box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:16px">暂无成员数据</div>';
+    return;
+  }
+  box.innerHTML = adminUsersCache.map((u, idx) => {
+    const isSelf = u.username === authUser;
+    const p = u.permissions || {};
+    const statusBadge = u.status === 'active'
+      ? '<span class="pill pill-ok">正常</span>'
+      : '<span class="pill" style="background:var(--err-bg);color:var(--err)">已禁用</span>';
+    const roleBadge = u.role === 'admin'
+      ? '<span class="pill" style="background:var(--brand-soft);color:var(--brand)">管理员</span>'
+      : '<span class="pill">普通用户</span>';
+    const permRow = u.role === 'admin' ? '<div style="font-size:11.5px;color:var(--muted)">管理员拥有全部权限</div>' : (
+      '<div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px;margin-top:8px">' +
+        '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (p.can_custom_ai ? 'checked' : '') + ' onchange="toggleUserPerm(' + idx + ',\'can_custom_ai\',this.checked)"> 自定义AI/STT</label>' +
+        '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (p.can_custom_smtp ? 'checked' : '') + ' onchange="toggleUserPerm(' + idx + ',\'can_custom_smtp\',this.checked)"> 自定义SMTP</label>' +
+        '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (p.can_use_system_ai ? 'checked' : '') + ' onchange="toggleUserPerm(' + idx + ',\'can_use_system_ai\',this.checked)"> 系统AI配额</label>' +
+        '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (p.can_use_system_smtp ? 'checked' : '') + ' onchange="toggleUserPerm(' + idx + ',\'can_use_system_smtp\',this.checked)"> 系统SMTP</label>' +
+        '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (p.can_schedule_cron ? 'checked' : '') + ' onchange="toggleUserPerm(' + idx + ',\'can_schedule_cron\',this.checked)"> 定时监控</label>' +
+        '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" ' + (p.can_batch_summarize ? 'checked' : '') + ' onchange="toggleUserPerm(' + idx + ',\'can_batch_summarize\',this.checked)"> 跨视频综述</label>' +
+      '</div>'
+    );
+    const actions = isSelf ? '' : (
+      '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+        '<button type="button" class="btn btn-sm" onclick="toggleAdminUserStatus(\'' + esc(u.username) + '\',\'' + (u.status === 'active' ? 'disabled' : 'active') + '\')">' + (u.status === 'active' ? '禁用' : '启用') + '</button>' +
+        '<button type="button" class="btn btn-sm" onclick="resetAdminUserPass(\'' + esc(u.username) + '\')">重置密码</button>' +
+        '<button type="button" class="btn btn-sm" style="color:var(--err)" onclick="deleteAdminUser(\'' + esc(u.username) + '\')">删除</button>' +
+      '</div>'
+    );
+    return '<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--bg)">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+        '<div style="display:flex;align-items:center;gap:8px"><strong>' + esc(u.display_name || u.username) + '</strong><span style="font-size:12px;color:var(--muted)">@' + esc(u.username) + '</span>' + roleBadge + statusBadge + '</div>' +
+        actions +
+      '</div>' +
+      permRow +
+    '</div>';
+  }).join('');
+}
+
+async function saveAdminAuthConfig() {
+  const splitLines = (id) => document.getElementById(id).value.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean);
+  const payload = {
+    register_mode: document.getElementById('admRegMode').value,
+    whitelist: splitLines('admWhitelist'),
+    blacklist: splitLines('admBlacklist'),
+    default_permissions: {
+      max_ups: parseInt(document.getElementById('admDefMaxUps').value || '30', 10) || 0,
+      can_custom_ai: document.getElementById('admDefCustomAi').checked,
+      can_custom_smtp: document.getElementById('admDefCustomSmtp').checked,
+      can_use_system_ai: document.getElementById('admDefSysAi').checked,
+      can_use_system_smtp: document.getElementById('admDefSysSmtp').checked,
+      can_schedule_cron: document.getElementById('admDefCron').checked,
+      can_batch_summarize: document.getElementById('admDefBatch').checked,
+      can_export: true,
+    },
+  };
+  try {
+    const r = await apiFetch('/api/admin/auth-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '保存失败', true); return; }
+    toast('注册策略与默认权限已更新');
+  } catch (e) { toast('保存失败：' + e.message, true); }
+}
+
+async function createAdminUser() {
+  const username = document.getElementById('admNewUser').value.trim();
+  const password = document.getElementById('admNewPass').value;
+  const role = document.getElementById('admNewRole').value;
+  if (!username || password.length < 6) { toast('请输入用户名且密码至少 6 位', true); return; }
+  try {
+    const r = await apiFetch('/api/admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, role }) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || '创建失败', true); return; }
+    document.getElementById('admNewUser').value = '';
+    document.getElementById('admNewPass').value = '';
+    toast('已创建账号：' + username);
+    loadAdminPanel();
+  } catch (e) { toast('创建失败：' + e.message, true); }
+}
+
+async function toggleUserPerm(idx, key, val) {
+  const u = adminUsersCache[idx];
+  if (!u) return;
+  const nextPerms = { ...(u.permissions || {}), [key]: val };
+  try {
+    const r = await apiFetch('/api/admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u.username, permissions: nextPerms }) });
+    if (r.ok) { u.permissions = nextPerms; toast('已更新 ' + u.username + ' 权限'); }
+  } catch {}
+}
+
+async function toggleAdminUserStatus(username, status) {
+  try {
+    const r = await apiFetch('/api/admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, status }) });
+    if (r.ok) { toast('已' + (status === 'active' ? '启用' : '禁用') + ' ' + username); loadAdminPanel(); }
+  } catch {}
+}
+
+async function resetAdminUserPass(username) {
+  const np = prompt('输入「' + username + '」的新密码（至少 6 位）：');
+  if (!np || np.length < 6) return;
+  try {
+    const r = await apiFetch('/api/admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password: np }) });
+    if (r.ok) toast('已重置 ' + username + ' 的密码');
+  } catch {}
+}
+
+async function deleteAdminUser(username) {
+  if (!confirm('确定永久删除成员「' + username + '」及其全部独立数据？')) return;
+  try {
+    const r = await apiFetch('/api/admin/users/' + encodeURIComponent(username), { method: 'DELETE' });
+    if (r.ok) { toast('已删除成员 ' + username); loadAdminPanel(); }
+  } catch {}
 }
 function exportLibraryBackupJson() {
   const blob = new Blob([JSON.stringify({ library: libraryState, exported_at: new Date().toISOString() }, null, 2)], { type: 'application/json;charset=utf-8' });
@@ -4963,7 +3872,7 @@ function saveUserPrefs() {
     default_view: document.getElementById('prefDefaultView').value || 'summary',
     reader_fs: fsVal,
   };
-  localStorage.setItem(LS_PREFS, JSON.stringify(prefs));
+  localStorage.setItem(userLsKey(LS_PREFS), JSON.stringify(prefs));
   applyUserPrefsToUi();
   applyViewMode();
   toast('偏好设置已保存');
@@ -6136,9 +5045,9 @@ function jumpTrMatch(dir) {
   document.getElementById('trMatchCount').textContent = (trMatchIndex + 1) + ' / ' + marks.length;
 }
 
-function getVideoChats(jobId) { try { return (JSON.parse(localStorage.getItem(LS_CHATS) || '{}'))[jobId] || []; } catch { return []; } }
+function getVideoChats(jobId) { try { return (JSON.parse(localStorage.getItem(userLsKey(LS_CHATS)) || '{}'))[jobId] || []; } catch { return []; } }
 function saveVideoChats(jobId, msgs) {
-  try { const all = JSON.parse(localStorage.getItem(LS_CHATS) || '{}'); all[jobId] = msgs.slice(-20); localStorage.setItem(LS_CHATS, JSON.stringify(all)); } catch {}
+  try { const all = JSON.parse(localStorage.getItem(userLsKey(LS_CHATS)) || '{}'); all[jobId] = msgs.slice(-20); localStorage.setItem(userLsKey(LS_CHATS), JSON.stringify(all)); } catch {}
 }
 function renderVideoChat(jobId) {
   const msgs = getVideoChats(jobId), box = document.getElementById('chatMessages');
@@ -8091,65 +7000,9 @@ bootstrapAuth();
 
 export default {
   async fetch(request, env, ctx) {
-    if (request.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
-    const url = new URL(request.url);
-    const path = url.pathname;
-
-    try {
-      if (path === '/api/auth/login' && request.method === 'POST') return await handleLogin(request, env);
-      if (path === '/api/auth/me' && request.method === 'GET') return await handleAuthMe(request, env);
-      if (path === '/api/auth/logout' && request.method === 'POST') return await handleLogout(request);
-      if (path === '/api/monitor-config' && request.method === 'GET') return await handleGetMonitorConfig(request, env);
-      if (path === '/api/monitor-config' && request.method === 'POST') return await handleSaveMonitorConfig(request, env);
-      if (path === '/api/up-lookup' && request.method === 'GET') return await handleUpLookup(request, env);
-      if (path === '/api/bili-info' && request.method === 'GET') return await handleBiliInfo(request, env);
-      if (path === '/api/bili-preview' && request.method === 'GET') return await handleBiliPreview(request, env);
-      if (path === '/api/bili-media' && request.method === 'GET') return await handleBiliMedia(request);
-      if (path === '/api/bili-fav' && request.method === 'GET') return await handleBiliFav(request, env);
-      if (path === '/api/bili-search' && request.method === 'GET') return await handleBiliSearch(request, env);
-      if (path === '/api/bili-cover' && request.method === 'GET') return await handleBiliCover(request, env, ctx);
-      if (path === '/api/up-videos' && request.method === 'GET') return await handleGetUpVideos(request, env, ctx);
-      if (path === '/api/monitor-archive' && request.method === 'GET') return await handleGetMonitorArchive(request, env);
-      if (path === '/api/monitor-archive' && request.method === 'POST') return await handlePostMonitorArchive(request, env);
-      if (path === '/api/cron-trigger' && (request.method === 'POST' || request.method === 'GET')) return await handleCronTrigger(request, env);
-      if (path === '/api/monitor-run' && request.method === 'POST') return await handleManualMonitorRun(request, env);
-      if (path === '/api/stats' && request.method === 'GET') return await handleStats(request, env);
-      if (path === '/api/callback' && request.method === 'POST') return await handleCallback(request, env);
-      if (path === '/api/progress' && request.method === 'POST') return await handleProgress(request, env);
-      if (path === '/favicon.svg' || path === '/favicon.ico') {
-        const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="18" fill="#FB7299"/><g fill="none" stroke="#fff" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" transform="translate(8,8)"><rect x="6" y="12" width="36" height="26" rx="6"/><path d="M16 6l6 6M32 6l-6 6"/><path d="M18 24v4M30 24v4"/></g></svg>';
-        return new Response(svg, { status: 200, headers: { ...CORS_HEADERS, 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=604800' } });
-      }
-      if (path === '/' || path === '/index.html') return htmlResponse(generateFrontendPage());
-
-      // Protected personal workspace APIs (require single-device persistent cookie or Bearer token)
-      const authedPaths = ['/api/library', '/api/submit', '/api/history', '/api/jobs', '/api/resummarize', '/api/chat', '/api/synthesize'];
-      if (authedPaths.some(p => path === p || path.startsWith('/api/jobs/'))) {
-        const sess = await verifySessionToken(request, env);
-        if (!sess) return errorResponse('请先登录账号', 401);
-      }
-
-      if (path === '/api/library' && request.method === 'GET') return await handleGetLibrary(request, env);
-      if (path === '/api/library' && request.method === 'POST') return await handleSaveLibrary(request, env);
-      if (path === '/api/submit' && request.method === 'POST') return await handleSubmit(request, env, ctx);
-      if (path === '/api/history' && request.method === 'GET') return await handleGetHistory(request, env);
-      if (path === '/api/history' && request.method === 'POST') return await handlePostHistory(request, env);
-      if (path === '/api/history' && request.method === 'DELETE') return await handleDeleteHistory(request, env);
-      if (path === '/api/jobs' && request.method === 'GET') return await handleListJobs(request, env);
-      if (path.startsWith('/api/jobs/') && request.method === 'GET') return await handleGetJob(request, env, path.replace('/api/jobs/', ''));
-      if (path.startsWith('/api/jobs/') && request.method === 'DELETE') return await handleDeleteJob(request, env, path.replace('/api/jobs/', ''));
-      if (path === '/api/resummarize' && request.method === 'POST') return await handleResummarize(request, env);
-      if (path === '/api/chat' && request.method === 'POST') return await handleVideoChat(request, env);
-      if (path === '/api/synthesize' && request.method === 'POST') return await handleSynthesize(request, env);
-
-      return errorResponse('Not Found', 404);
-    } catch (err) {
-      console.error('Worker error:', err);
-      return errorResponse('Internal Server Error: ' + err.message, 500);
-    }
+    return handleFetch(request, env, ctx, generateFrontendPage);
   },
-
   async scheduled(event, env, ctx) {
-    await handleCron(event, env);
+    return handleScheduled(event, env, ctx);
   },
 };

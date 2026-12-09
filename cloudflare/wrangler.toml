@@ -2,21 +2,46 @@ name = "bilibili-ai-summary-api"
 main = "worker.js"
 compatibility_date = "2025-02-01"
 
-# ─── R2 Bucket 绑定 ────────────────────────────
-[[r2_buckets]]
-binding = "BILIBILI_BUCKET"
-bucket_name = "bilibili-summary"
+# ─── 定时触发器 (Cloudflare Cron，每小时检查一次各用户的定时监控计划) ───
+[triggers]
+crons = ["0 * * * *"]
+
+# ─── 存储后端（默认推荐 Cloudflare D1，免费无需绑定信用卡） ───
+# 首次部署前请先执行: npx wrangler d1 create bilibili-summary
+# 然后将返回的 database_id 填入下方即可：
+[[d1_databases]]
+binding = "DB"
+database_name = "bilibili-summary"
+database_id = "YOUR_D1_DATABASE_ID"
+
+# 可选方式 2：Turso (libSQL HTTP)，无需任何 CF 存储绑定，只需设置 Secret：
+#   wrangler secret put TURSO_DATABASE_URL   (如 libsql://your-db.turso.io)
+#   wrangler secret put TURSO_AUTH_TOKEN
+
+# 可选方式 3：Cloudflare R2（如已开通 R2 可取消注释并注释上方 D1）
+# [[r2_buckets]]
+# binding = "BILIBILI_BUCKET"
+# bucket_name = "bilibili-summary"
 
 # ──────────────────────────────────────────────
-# Environment Variables (set via wrangler secret)
+# Environment Variables / Secrets (via wrangler secret put)
 # ──────────────────────────────────────────────
-# GH_OWNER            — GitHub repo owner (e.g. shiranzby)
-# GH_REPO             — GitHub repo name (e.g. bilibili-ai-summary)
-# GH_TOKEN            — GitHub Personal Access Token with repo & workflow scope
-# GH_REF              — Git branch (default: main)
-# ADMIN_USERNAME      — Web 管理后台登录账号 (默认 shiran)
-# ADMIN_PASSWORD      — Web 管理后台登录密码 (开启监控配置弹窗必需)
-# CRON_BASE_URL       — 外部定时平台地址 (如 https://cron.shyapi.de5.net)
-# CRON_USERNAME       — 定时平台登录账号
-# CRON_PASSWORD       — 定时平台登录密码
-# CRON_TRIGGER_SECRET — Worker /api/cron-trigger 与 GHA 拉取在线配置的共享密钥
+# ADMIN_USERNAME      — 初始管理员账号 (默认 shiran)
+# ADMIN_PASSWORD      — 初始管理员密码 (必配)
+# SESSION_SECRET      — 会话签名密钥 (建议配置随机长字符串)
+#
+# 以下为可选「系统默认配额」（管理员可在后台决定是否授权给普通用户使用；
+# 开启自定义权限的用户也可直接在网页设置里填写自己的 Base URL / API Key / SMTP）
+# LLM_BASE_URL        — 系统默认 LLM 接口 (默认 https://api.siliconflow.cn/v1)
+# LLM_API_KEY         — 系统默认 LLM API Key
+# LLM_MODEL           — 系统默认总结模型
+# STT_BASE_URL        — 系统默认语音转文字接口
+# STT_API_KEY         — 系统默认 STT API Key
+# STT_MODEL           — 系统默认 STT 模型
+# SMTP_HOST           — 系统默认 SMTP 服务器 (如 smtp.qq.com)
+# SMTP_PORT           — SMTP 端口 (默认 465)
+# SMTP_SECURE         — ssl | starttls | none (默认 ssl)
+# SMTP_USER           — SMTP 登录账号
+# SMTP_PASS           — SMTP 授权码
+# SMTP_FROM           — 发件人邮箱
+# BILI_PROXY_URL      — 可选 B 站接口中继地址
